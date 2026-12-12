@@ -1,0 +1,6 @@
+{
+  "name": "ECP5 Studio",
+  "description": "Visual FPGA IP Integrator & Schematic IDE for Lattice ECP5-25F (Colorlight 5A-75E) and Icestudio (.ice) projects with Yosys/nextpnr-ecp5 Local Bridge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

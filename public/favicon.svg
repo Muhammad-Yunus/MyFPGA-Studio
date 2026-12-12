@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#00979D"/>
+  <!-- QFP Pins -->
+  <g stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round">
+    <line x1="22" y1="10" x2="22" y2="15"/>
+    <line x1="28.6" y1="10" x2="28.6" y2="15"/>
+    <line x1="35.3" y1="10" x2="35.3" y2="15"/>
+    <line x1="42" y1="10" x2="42" y2="15"/>
+    <line x1="22" y1="49" x2="22" y2="54"/>
+    <line x1="28.6" y1="49" x2="28.6" y2="54"/>
+    <line x1="35.3" y1="49" x2="35.3" y2="54"/>
+    <line x1="42" y1="49" x2="42" y2="54"/>
+    <line x1="10" y1="22" x2="15" y2="22"/>
+    <line x1="10" y1="28.6" x2="15" y2="28.6"/>
+    <line x1="10" y1="35.3" x2="15" y2="35.3"/>
+    <line x1="10" y1="42" x2="15" y2="42"/>
+    <line x1="49" y1="22" x2="54" y2="22"/>
+    <line x1="49" y1="28.6" x2="54" y2="28.6"/>
+    <line x1="49" y1="35.3" x2="54" y2="35.3"/>
+    <line x1="49" y1="42" x2="54" y2="42"/>
+  </g>
+  <!-- Package Frame -->
+  <rect x="16" y="16" width="32" height="32" rx="4" stroke="#FFFFFF" stroke-width="3.5"/>
+  <!-- Internal Signal Traces & Vias -->
+  <path d="M22 25 L29 32 L22 39 M42 25 L35 32 L42 39 M27 22 L37 32 L27 42" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="32" cy="23" r="2.1" fill="#E47128"/>
+  <circle cx="32" cy="41" r="2.1" fill="#E47128"/>
+  <circle cx="24" cy="32" r="2.1" fill="#E47128"/>
+  <circle cx="40" cy="32" r="2.1" fill="#E47128"/>
+</svg>
