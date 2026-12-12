@@ -81,6 +81,10 @@ export interface CanvasNode {
   blockId: string;
   instanceName: string;
   titleOverride?: string;
+  subtitleOverride?: string;
+  colorThemeOverride?: BlockColorTheme;
+  symbolKeyOverride?: string;
+  portsOverride?: IpPort[];
   x: number;
   y: number;
   parameterValues: Record<string, string | number | boolean>;
@@ -229,11 +233,17 @@ export interface IceBlock {
   data?: {
     name?: string;
     code?: string;
+    info?: string;
     value?: string | number;
+    list?: string;
+    format?: number;
+    blockColor?: string;
+    readonly?: boolean;
+    virtual?: boolean;
     pins?: Array<{ index?: string; name?: string; value?: string }>;
     ports?: {
-      in?: Array<{ name: string; size?: number }>;
-      out?: Array<{ name: string; size?: number }>;
+      in?: Array<{ name: string; size?: number; range?: string }>;
+      out?: Array<{ name: string; size?: number; range?: string }>;
     };
     params?: Array<{ name: string; value?: string }>;
     clock?: boolean;
@@ -245,6 +255,7 @@ export interface IceWire {
   source: { block: string; port: string };
   target: { block: string; port: string };
   size?: number;
+  vertices?: Array<{ x: number; y: number }>;
 }
 
 export interface IceProjectJson {

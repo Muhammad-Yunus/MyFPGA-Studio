@@ -112,11 +112,18 @@ export function verifyProjectPreflight(
         : null;
 
     const srcPort =
+      srcNode.portsOverride?.find((p) => p.id === w.sourcePortId) ||
       srcParsed?.ports.find((p) => p.id === w.sourcePortId) ||
       srcDef?.ports.find((p) => p.id === w.sourcePortId);
     const tgtPort =
+      tgtNode.portsOverride?.find((p) => p.id === w.targetPortId) ||
       tgtParsed?.ports.find((p) => p.id === w.targetPortId) ||
       tgtDef?.ports.find((p) => p.id === w.targetPortId);
+
+    const tgtParam = tgtParsed?.parameters.find((p) => p.name === w.targetPortId);
+    if (!tgtPort && tgtParam && srcPort && srcNode.blockId === 'ice_constant') {
+      continue;
+    }
 
     if (!srcPort || !tgtPort) {
       diagnostics.push({
@@ -141,7 +148,12 @@ export function verifyProjectPreflight(
         message: `Wire target '${tgtPort.id}' is not an input port.`,
       });
     }
-    if (srcPort.width !== tgtPort.width && srcPort.width > 1 && tgtPort.width > 1) {
+    if (
+      srcNode.blockId !== 'ice_constant' &&
+      srcPort.width !== tgtPort.width &&
+      srcPort.width > 1 &&
+      tgtPort.width > 1
+    ) {
       diagnostics.push({
         severity: 'error',
         source: `${srcNode.instanceName}.${srcPort.id}`,

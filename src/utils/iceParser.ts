@@ -1,6 +1,27 @@
 import { COLORLIGHT_BOARDS, getDefaultPinsForRevision } from '../data/boards';
 import { createIdleBuildReport } from '../data/sampleProjects';
-import { BoardRevision, CanvasNode, CanvasWire, FpgaProject, IceProjectJson, PinAssignment } from '../types/fpga';
+import {
+  BoardRevision,
+  CanvasNode,
+  CanvasWire,
+  FpgaProject,
+  IceBlock,
+  IceProjectJson,
+  IpParameter,
+  IpPort,
+  PinAssignment,
+} from '../types/fpga';
+import { parseVerilogModule, rewriteVerilogModuleName, sanitizeVerilogIdentifier } from './verilogParser';
+
+export interface ParsedIcePinInfo {
+  id: string;
+  label: string;
+  direction: 'input' | 'output';
+  width: number;
+  rawPins: string[];
+  isClock: boolean;
+  isVirtual: boolean;
+}
 
 export interface ParsedIceSummary {
   filename: string;
@@ -10,67 +31,189 @@ export interface ParsedIceSummary {
   blockCount: number;
   wireCount: number;
   dependencyCount: number;
+  dependencyNames: string[];
   blockTypes: string[];
+  infoNotes: string[];
+  labelTunnels: string[];
+  pinSummary: ParsedIcePinInfo[];
+  codeBlockCount: number;
+  constantCount: number;
   hasEcp5Extensions: boolean;
   rawJson: IceProjectJson;
 }
 
+export interface IceMigrationOptions {
+  targetRevision: BoardRevision;
+  clockMode: 'direct_25m' | 'pll_50m' | 'pll_100m';
+  autoLpfHub75: boolean;
+  groupHierarchy: boolean;
+}
+
+export interface IceMigrationReport {
+  project: FpgaProject;
+  importedNodeCount: number;
+  resolvedTunnels: string[];
+  implicitClockTargets: number;
+  pllInjected: boolean;
+  preservedPins: string[];
+  remappedPins: Array<{ signal: string; fromPin: string; toPin: string; reason: string }>;
+  warnings: string[];
+}
+
 export const SAMPLE_ICE_FILES: Record<string, { filename: string; json: IceProjectJson }> = {
-  'riscv_soc_v1.2.ice': {
-    filename: 'riscv_soc_v1.2.ice',
+  '03. Ring of four DFFs.ice': {
+    filename: '03. Ring of four DFFs.ice',
     json: {
       version: '1.2',
       package: {
-        name: 'riscv_soc_v1.2',
-        version: '1.2.0',
-        description: 'PicoRV32 SoC with EBR RAM, UART, and GPIO imported from Icestudio iCE40-HX8K',
+        name: '03. Ring of four DFFs',
+        version: '1.0.0',
+        description: 'A ring of four D flip-flops. The sequence is shown in the LEDs',
         author: 'FPGAwars / Icestudio',
       },
       design: {
-        board: 'iCE40-HX8K',
+        board: 'ColorLight-5A-75E-V6',
         graph: {
           blocks: [
-            { id: 'b-clk', type: 'basic.input', position: { x: 80, y: 120 }, data: { name: 'clk', pins: [{ name: 'CLK', value: 'J3' }], clock: true } },
-            { id: 'b-rst', type: 'basic.input', position: { x: 80, y: 240 }, data: { name: 'rst_n', pins: [{ name: 'KEY1', value: 'R9' }] } },
-            { id: 'b-rx', type: 'basic.input', position: { x: 80, y: 340 }, data: { name: 'uart_rx', pins: [{ name: 'RX', value: 'B12' }] } },
-            { id: 'b-const', type: 'basic.constant', position: { x: 260, y: 80 }, data: { name: 'BAUD_DIV', value: '434' } },
             {
-              id: 'b-soc',
-              type: 'basic.code',
-              position: { x: 420, y: 180 },
-              data: {
-                name: 'riscv_soc',
-                code: 'module riscv_soc(input clk, input rst_n, input uart_rx, output uart_tx, output [7:0] led_out);\n  assign uart_tx = uart_rx;\n  assign led_out = 8\'hA5;\nendmodule',
-                ports: {
-                  in: [{ name: 'clk' }, { name: 'rst_n' }, { name: 'uart_rx' }],
-                  out: [{ name: 'uart_tx' }, { name: 'led_out', size: 8 }],
-                },
-              },
+              id: 'info-1',
+              type: 'basic.info',
+              position: { x: 80, y: 40 },
+              data: { info: 'A ring of four D flip-flops\nThe sequence is shown in the LEDs', readonly: true },
             },
-            { id: 'b-led', type: 'basic.output', position: { x: 760, y: 160 }, data: { name: 'LED1', pins: [{ name: 'LED1', value: 'B5' }] } },
-            { id: 'b-tx', type: 'basic.output', position: { x: 760, y: 280 }, data: { name: 'UART_TX', pins: [{ name: 'TX', value: 'B10' }] } },
-            { id: 'b-dep1', type: 'iceGates.and2', position: { x: 420, y: 400 }, data: { name: 'glue_and' } },
-            { id: 'b-dep2', type: 'iceMux.mux2', position: { x: 580, y: 400 }, data: { name: 'io_mux' } },
+            { id: 'lbl-loop-in', type: 'basic.inputLabel', position: { x: 80, y: 200 }, data: { name: 'loop', blockColor: 'fuchsia' } },
+            { id: 'lbl-tic-0', type: 'basic.inputLabel', position: { x: 100, y: 290 }, data: { name: 'tic', blockColor: 'darkblue' } },
+            { id: 'dff-0', type: 'dep_dff_load', position: { x: 200, y: 180 }, data: {} },
+            { id: 'led-0', type: 'basic.output', position: { x: 300, y: 80 }, data: { name: 'LED', pins: [{ index: '0', name: 'LED1', value: 'T6' }] } },
+
+            { id: 'lbl-tic-1', type: 'basic.inputLabel', position: { x: 260, y: 290 }, data: { name: 'tic', blockColor: 'darkblue' } },
+            { id: 'dff-1', type: 'dep_dff_load', position: { x: 360, y: 180 }, data: {} },
+            { id: 'led-1', type: 'basic.output', position: { x: 460, y: 80 }, data: { name: 'LED', pins: [{ index: '0', name: '', value: '' }] } },
+
+            { id: 'lbl-tic-2', type: 'basic.inputLabel', position: { x: 420, y: 290 }, data: { name: 'tic', blockColor: 'darkblue' } },
+            { id: 'dff-2', type: 'dep_dff_load', position: { x: 520, y: 180 }, data: {} },
+            { id: 'led-2', type: 'basic.output', position: { x: 620, y: 80 }, data: { name: 'LED', pins: [{ index: '0', name: '', value: '' }] } },
+
+            { id: 'lbl-tic-3', type: 'basic.inputLabel', position: { x: 580, y: 290 }, data: { name: 'tic', blockColor: 'darkblue' } },
+            { id: 'dff-3', type: 'dep_dff_load', position: { x: 680, y: 180 }, data: {} },
+            { id: 'led-3', type: 'basic.output', position: { x: 780, y: 80 }, data: { name: 'LED', pins: [{ index: '0', name: '', value: '' }] } },
+
+            { id: 'not-0', type: 'dep_not_gate', position: { x: 840, y: 190 }, data: {} },
+            { id: 'lbl-loop-out', type: 'basic.outputLabel', position: { x: 980, y: 200 }, data: { name: 'loop', blockColor: 'fuchsia' } },
+
+            { id: 'const-500', type: 'basic.constant', position: { x: 180, y: 380 }, data: { name: '', value: '500', local: false } },
+            { id: 'hb-0', type: 'dep_heartbeat_ms', position: { x: 180, y: 490 }, data: {} },
+            { id: 'lbl-tic-out', type: 'basic.outputLabel', position: { x: 320, y: 500 }, data: { name: 'tic', blockColor: 'darkblue' } },
           ],
           wires: [
-            { source: { block: 'b-clk', port: 'out' }, target: { block: 'b-soc', port: 'clk' } },
-            { source: { block: 'b-rst', port: 'out' }, target: { block: 'b-soc', port: 'rst_n' } },
-            { source: { block: 'b-rx', port: 'out' }, target: { block: 'b-soc', port: 'uart_rx' } },
-            { source: { block: 'b-soc', port: 'led_out' }, target: { block: 'b-led', port: 'in' } },
-            { source: { block: 'b-soc', port: 'uart_tx' }, target: { block: 'b-tx', port: 'in' } },
+            { source: { block: 'lbl-loop-in', port: 'out' }, target: { block: 'dff-0', port: 'd' } },
+            { source: { block: 'lbl-tic-0', port: 'out' }, target: { block: 'dff-0', port: 'load' } },
+            { source: { block: 'dff-0', port: 'q' }, target: { block: 'led-0', port: 'in' } },
+            { source: { block: 'dff-0', port: 'q' }, target: { block: 'dff-1', port: 'd' } },
+
+            { source: { block: 'lbl-tic-1', port: 'out' }, target: { block: 'dff-1', port: 'load' } },
+            { source: { block: 'dff-1', port: 'q' }, target: { block: 'led-1', port: 'in' } },
+            { source: { block: 'dff-1', port: 'q' }, target: { block: 'dff-2', port: 'd' } },
+
+            { source: { block: 'lbl-tic-2', port: 'out' }, target: { block: 'dff-2', port: 'load' } },
+            { source: { block: 'dff-2', port: 'q' }, target: { block: 'led-2', port: 'in' } },
+            { source: { block: 'dff-2', port: 'q' }, target: { block: 'dff-3', port: 'd' } },
+
+            { source: { block: 'lbl-tic-3', port: 'out' }, target: { block: 'dff-3', port: 'load' } },
+            { source: { block: 'dff-3', port: 'q' }, target: { block: 'led-3', port: 'in' } },
+            { source: { block: 'dff-3', port: 'q' }, target: { block: 'not-0', port: 'in' } },
+
+            { source: { block: 'not-0', port: 'out' }, target: { block: 'lbl-loop-out', port: 'in' } },
+            { source: { block: 'const-500', port: 'constant-out' }, target: { block: 'hb-0', port: 'ms' } },
+            { source: { block: 'hb-0', port: 'out' }, target: { block: 'lbl-tic-out', port: 'in' } },
           ],
         },
       },
       dependencies: {
-        iceGates: {
+        dep_dff_load: {
           version: '1.2',
-          package: { name: 'iceGates', version: '1.0.0', description: 'Logic Gate Collection' },
-          design: { board: 'iCE40-HX8K', graph: { blocks: [], wires: [] } },
+          package: { name: 'Biestable D (load)', version: '1.0.0', description: 'D flip-flop with synchronous load enable' },
+          design: {
+            board: 'ColorLight-5A-75E-V6',
+            graph: {
+              blocks: [
+                { id: 'clk', type: 'basic.input', position: { x: 40, y: 40 }, data: { name: 'clk', clock: true } },
+                { id: 'd', type: 'basic.input', position: { x: 40, y: 120 }, data: { name: 'd' } },
+                { id: 'load', type: 'basic.input', position: { x: 40, y: 200 }, data: { name: 'load' } },
+                { id: 'q', type: 'basic.output', position: { x: 420, y: 120 }, data: { name: 'q' } },
+                {
+                  id: 'code',
+                  type: 'basic.code',
+                  position: { x: 200, y: 100 },
+                  data: {
+                    code: 'reg q_reg = 1\'b0;\nalways @(posedge clk)\n  if (load)\n    q_reg <= d;\nassign q = q_reg;',
+                    ports: { in: [{ name: 'clk' }, { name: 'd' }, { name: 'load' }], out: [{ name: 'q' }] },
+                  },
+                },
+              ],
+              wires: [
+                { source: { block: 'clk', port: 'out' }, target: { block: 'code', port: 'clk' } },
+                { source: { block: 'd', port: 'out' }, target: { block: 'code', port: 'd' } },
+                { source: { block: 'load', port: 'out' }, target: { block: 'code', port: 'load' } },
+                { source: { block: 'code', port: 'q' }, target: { block: 'q', port: 'in' } },
+              ],
+            },
+          },
         },
-        iceMux: {
+        dep_not_gate: {
           version: '1.2',
-          package: { name: 'iceMux', version: '1.0.0', description: 'Multiplexer Collection' },
-          design: { board: 'iCE40-HX8K', graph: { blocks: [], wires: [] } },
+          package: { name: 'Not', version: '1.0.0', description: 'Single-bit inverter gate' },
+          design: {
+            board: 'ColorLight-5A-75E-V6',
+            graph: {
+              blocks: [
+                { id: 'in', type: 'basic.input', position: { x: 40, y: 80 }, data: { name: 'in' } },
+                { id: 'out', type: 'basic.output', position: { x: 360, y: 80 }, data: { name: 'out' } },
+                {
+                  id: 'code',
+                  type: 'basic.code',
+                  position: { x: 180, y: 60 },
+                  data: {
+                    code: 'assign out = ~in;',
+                    ports: { in: [{ name: 'in' }], out: [{ name: 'out' }] },
+                  },
+                },
+              ],
+              wires: [
+                { source: { block: 'in', port: 'out' }, target: { block: 'code', port: 'in' } },
+                { source: { block: 'code', port: 'out' }, target: { block: 'out', port: 'in' } },
+              ],
+            },
+          },
+        },
+        dep_heartbeat_ms: {
+          version: '1.2',
+          package: { name: 'Corazon_ms', version: '1.0.0', description: 'Periodic tic pulse generator in milliseconds' },
+          design: {
+            board: 'ColorLight-5A-75E-V6',
+            graph: {
+              blocks: [
+                { id: 'clk', type: 'basic.input', position: { x: 40, y: 40 }, data: { name: 'clk', clock: true } },
+                { id: 'ms', type: 'basic.constant', position: { x: 180, y: 20 }, data: { name: 'ms', value: '500', local: false } },
+                { id: 'out', type: 'basic.output', position: { x: 420, y: 120 }, data: { name: 'out' } },
+                {
+                  id: 'code',
+                  type: 'basic.code',
+                  position: { x: 200, y: 100 },
+                  data: {
+                    code: 'localparam integer CYCLES = ms * 25000;\nreg [31:0] cnt = 32\'d0;\nreg tic_r = 1\'b0;\nalways @(posedge clk) begin\n  if (cnt >= CYCLES - 1) begin\n    cnt <= 32\'d0;\n    tic_r <= 1\'b1;\n  end else begin\n    cnt <= cnt + 1\'b1;\n    tic_r <= 1\'b0;\n  end\nend\nassign out = tic_r;',
+                    params: [{ name: 'ms' }],
+                    ports: { in: [{ name: 'clk' }], out: [{ name: 'out' }] },
+                  },
+                },
+              ],
+              wires: [
+                { source: { block: 'clk', port: 'out' }, target: { block: 'code', port: 'clk' } },
+                { source: { block: 'ms', port: 'constant-out' }, target: { block: 'code', port: 'ms' } },
+                { source: { block: 'code', port: 'out' }, target: { block: 'out', port: 'in' } },
+              ],
+            },
+          },
         },
       },
     },
@@ -82,17 +225,26 @@ export const SAMPLE_ICE_FILES: Record<string, { filename: string; json: IceProje
       package: {
         name: 'ice40_blinky_uart',
         version: '1.0.0',
-        description: 'Classic Icestudio Blinky + UART Echo migrated from Alhambra-II (iCE40HX4K)',
+        description: 'Classic Icestudio Blinky + Reset imported from Alhambra-II (iCE40HX4K)',
         author: 'Obijuan',
       },
       design: {
         board: 'Alhambra-II',
         graph: {
           blocks: [
-            { id: 'c1', type: 'basic.input', position: { x: 80, y: 140 }, data: { name: 'CLK', pins: [{ value: '49' }], clock: true } },
-            { id: 'c2', type: 'basic.input', position: { x: 80, y: 260 }, data: { name: 'SW1', pins: [{ value: '34' }] } },
-            { id: 'c3', type: 'basic.code', position: { x: 340, y: 180 }, data: { name: 'blinky_core', code: 'always @(posedge clk) cnt <= cnt + 1;' } },
-            { id: 'c4', type: 'basic.output', position: { x: 660, y: 180 }, data: { name: 'LED0', pins: [{ value: '45' }] } },
+            { id: 'c1', type: 'basic.input', position: { x: 80, y: 120 }, data: { name: 'CLK', pins: [{ value: '49' }], clock: true } },
+            { id: 'c2', type: 'basic.input', position: { x: 80, y: 240 }, data: { name: 'SW1', pins: [{ value: '34' }] } },
+            {
+              id: 'c3',
+              type: 'basic.code',
+              position: { x: 340, y: 160 },
+              data: {
+                name: 'blinky_core',
+                code: 'reg [23:0] cnt = 24\'d0;\nalways @(posedge clk) begin\n  if (!rst) cnt <= 24\'d0;\n  else cnt <= cnt + 1\'b1;\nend\nassign led = cnt[23];',
+                ports: { in: [{ name: 'clk' }, { name: 'rst' }], out: [{ name: 'led' }] },
+              },
+            },
+            { id: 'c4', type: 'basic.output', position: { x: 660, y: 160 }, data: { name: 'LED0', pins: [{ value: '45' }] } },
           ],
           wires: [
             { source: { block: 'c1', port: 'out' }, target: { block: 'c3', port: 'clk' } },
@@ -111,46 +263,616 @@ export function parseIceFile(filename: string, rawText: string): ParsedIceSummar
     throw new Error('Invalid Icestudio (.ice) schema: missing design.graph.blocks array.');
   }
 
-  const depNames = Object.keys(parsed.dependencies || {});
+  const depNames = Object.keys(parsed.dependencies || {}).map(
+    (k) => parsed.dependencies?.[k]?.package?.name || k
+  );
+
+  const blocks = parsed.design.graph.blocks;
+  const infoNotes: string[] = [];
+  const tunnelSet = new Set<string>();
+  const pinSummary: ParsedIcePinInfo[] = [];
+  let codeBlockCount = 0;
+  let constantCount = 0;
+
+  for (const b of blocks) {
+    if (b.type === 'basic.info' && b.data?.info) {
+      infoNotes.push(String(b.data.info).trim());
+    } else if (b.type === 'basic.inputLabel' || b.type === 'basic.outputLabel') {
+      if (b.data?.name) tunnelSet.add(b.data.name.trim());
+    } else if (b.type === 'basic.input' || b.type === 'basic.output') {
+      const rawPins = (b.data?.pins || []).map((p) => String(p.value || '').trim());
+      pinSummary.push({
+        id: b.id,
+        label: b.data?.name || (b.type === 'basic.input' ? 'IN' : 'OUT'),
+        direction: b.type === 'basic.input' ? 'input' : 'output',
+        width: Math.max(1, rawPins.length),
+        rawPins,
+        isClock: Boolean(b.data?.clock),
+        isVirtual: Boolean(b.data?.virtual),
+      });
+    } else if (b.type === 'basic.code') {
+      codeBlockCount++;
+    } else if (b.type === 'basic.constant' || b.type === 'basic.memory') {
+      constantCount++;
+    }
+  }
+
   const blockTypes = Array.from(
     new Set(
-      parsed.design.graph.blocks.map((b) => {
-        if (b.type.includes('.')) {
-          const [ns] = b.type.split('.');
-          return ns === 'basic' ? b.type : ns;
+      blocks.map((b) => {
+        if (parsed.dependencies && parsed.dependencies[b.type]) {
+          return parsed.dependencies[b.type].package?.name || b.type;
         }
         return b.type;
       })
     )
-  ).slice(0, 6);
+  ).slice(0, 8);
 
   return {
     filename,
     fileSizeKb: Math.max(1, Math.round(rawText.length / 1024)),
     version: parsed.version || '1.2',
-    sourceBoard: parsed.design.board || 'iCE40-HX8K',
-    blockCount: parsed.design.graph.blocks.length,
+    sourceBoard: parsed.design.board || 'Unknown',
+    blockCount: blocks.length,
     wireCount: (parsed.design.graph.wires || []).length,
     dependencyCount: depNames.length,
+    dependencyNames: depNames,
     blockTypes: blockTypes.length > 0 ? blockTypes : ['basic.code'],
+    infoNotes,
+    labelTunnels: Array.from(tunnelSet),
+    pinSummary,
+    codeBlockCount,
+    constantCount,
     hasEcp5Extensions: Boolean(parsed.ecp5_extensions),
     rawJson: parsed,
   };
 }
 
-export interface IceMigrationOptions {
-  targetRevision: BoardRevision;
-  clockMode: 'pll_50m' | 'pll_100m' | 'direct_25m';
-  autoLpfHub75: boolean;
-  groupHierarchy: boolean;
+function parseIcePortWidth(entry: { name: string; size?: number; range?: string }): number {
+  if (typeof entry.size === 'number' && entry.size > 0) return entry.size;
+  if (entry.range) {
+    const m = entry.range.match(/\[(\d+)\s*:\s*(\d+)\]/);
+    if (m) return Math.max(1, Math.abs(Number(m[1]) - Number(m[2])) + 1);
+  }
+  return 1;
 }
 
-export function migrateIceToEcp5Project(summary: ParsedIceSummary, opts: IceMigrationOptions): FpgaProject {
+function inferIcePortType(name: string, width: number, forceClock = false): IpPort['type'] {
+  if (forceClock) return 'clock';
+  const low = name.toLowerCase();
+  if (low === 'clk' || low === 'clock' || low.startsWith('clk_') || low.endsWith('_clk')) return 'clock';
+  if (low === 'rst' || low === 'rst_n' || low === 'reset') return 'reset';
+  return width > 1 ? 'bus' : 'bit';
+}
+
+function wrapIceCodeAsVerilogModule(
+  modName: string,
+  rawBody: string,
+  inPorts: Array<{ id: string; width: number; isClock?: boolean }>,
+  outPorts: Array<{ id: string; width: number }>,
+  paramNames: Array<{ name: string; defaultVal: string }>
+): string {
+  const cleanName = sanitizeVerilogIdentifier(modName, 'ice_mod');
+  const trimmed = (rawBody || '').trim();
+
+  // If the author already wrote a complete module ... endmodule in basic.code, rewrite its name cleanly
+  if (/^\s*module\s+[a-zA-Z_]/m.test(trimmed) && /\bendmodule\b/.test(trimmed)) {
+    return rewriteVerilogModuleName(trimmed, cleanName);
+  }
+
+  const allPorts = [
+    ...inPorts.map((p) => ({ ...p, dir: 'input' as const })),
+    ...outPorts.map((p) => ({ ...p, dir: 'output' as const })),
+  ];
+
+  const paramHeader =
+    paramNames.length > 0
+      ? ` #(\n${paramNames
+          .map((p) => `  parameter integer ${sanitizeVerilogIdentifier(p.name, 'P')} = ${p.defaultVal || '0'}`)
+          .join(',\n')}\n)`
+      : '';
+
+  // Check if body already explicitly declares `reg <outPort>` or `wire <outPort>`
+  const bodyHasExplicitPortVar = allPorts.some((p) =>
+    new RegExp(`\\b(reg|wire|logic)\\b[^;]*\\b${p.id}\\b`).test(trimmed)
+  );
+
+  if (bodyHasExplicitPortVar) {
+    // Non-ANSI port list makes internal `reg q = 0;` declarations 100% legal in Verilog-2001 / Yosys
+    const portList = allPorts.map((p) => `  ${p.id}`).join(',\n');
+    const dirDecls = allPorts
+      .map((p) => {
+        const range = p.width > 1 ? `[${p.width - 1}:0] ` : '';
+        return `  ${p.dir === 'input' ? 'input  wire' : 'output     '} ${range}${p.id};`;
+      })
+      .join('\n');
+
+    return `module ${cleanName}${paramHeader} (\n${portList}\n);\n${dirDecls}\n\n${trimmed || '  // Empty basic.code block'}\nendmodule`;
+  }
+
+  // ANSI Verilog-2001 declaration: detect procedural outputs (`always`/`initial` assigning to `out`) -> `output reg`
+  const portDecls = allPorts.map((p) => {
+    const range = p.width > 1 ? `[${p.width - 1}:0] ` : '';
+    if (p.dir === 'input') {
+      return `  input  wire ${range}${p.id}`;
+    }
+    const isProcedural =
+      new RegExp(`\\b${p.id}\\s*(?:\\[[^\\]]+\\]\\s*)?<=`).test(trimmed) ||
+      (/\balways\b|\binitial\b/.test(trimmed) && new RegExp(`\\b${p.id}\\s*=`).test(trimmed) && !new RegExp(`\\bassign\\s+${p.id}\\b`).test(trimmed));
+    return `  ${isProcedural ? 'output reg ' : 'output wire'} ${range}${p.id}`;
+  });
+
+  const fallbackBody =
+    trimmed ||
+    (outPorts.length > 0 ? outPorts.map((p) => `  assign ${p.id} = ${p.width}'d0;`).join('\n') : '  // No logic');
+
+  return `module ${cleanName}${paramHeader} (\n${portDecls.join(',\n')}\n);\n${fallbackBody}\nendmodule`;
+}
+
+interface CompiledIceModule {
+  moduleName: string;
+  verilogCode: string;
+  ports: IpPort[];
+  parameters: IpParameter[];
+  portAliasMap: Record<string, string>; // maps Icestudio port id / name / block UUID -> Verilog port/param id
+  helperModules: string[]; // nested sub-modules needed by this module
+  isTimerOrClock: boolean;
+}
+
+function isSimpleDependency(graphBlocks: IceBlock[]): boolean {
+  const logicBlocks = graphBlocks.filter(
+    (b) =>
+      b.type !== 'basic.input' &&
+      b.type !== 'basic.output' &&
+      b.type !== 'basic.constant' &&
+      b.type !== 'basic.memory' &&
+      b.type !== 'basic.inputLabel' &&
+      b.type !== 'basic.outputLabel' &&
+      b.type !== 'basic.info'
+  );
+  return logicBlocks.length === 1 && logicBlocks[0].type === 'basic.code';
+}
+
+function compileDependencyToVerilog(
+  depKey: string,
+  depJson: IceProjectJson,
+  rootDeps: Record<string, IceProjectJson>,
+  usedModuleNames: Set<string>,
+  depth = 0
+): CompiledIceModule {
+  const rawTitle = depJson.package?.name || depKey;
+  let baseName = sanitizeVerilogIdentifier(rawTitle.toLowerCase(), 'ice_dep');
+  while (usedModuleNames.has(baseName)) {
+    baseName = `${baseName}_v`;
+  }
+  usedModuleNames.add(baseName);
+
+  const blocks = depJson.design?.graph?.blocks || [];
+  const wires = depJson.design?.graph?.wires || [];
+  const portAliasMap: Record<string, string> = {};
+  const ports: IpPort[] = [];
+  const parameters: IpParameter[] = [];
+
+  // Map top-level I/O blocks and parameter constants inside this dependency
+  const seenPortIds = new Set<string>();
+  const allocPortId = (desired: string, fallback: string): string => {
+    let cid = sanitizeVerilogIdentifier(desired, fallback);
+    let idx = 1;
+    while (seenPortIds.has(cid)) {
+      cid = `${sanitizeVerilogIdentifier(desired, fallback)}_${idx++}`;
+    }
+    seenPortIds.add(cid);
+    return cid;
+  };
+
+  for (const b of blocks) {
+    if (b.type === 'basic.input') {
+      const width = Math.max(1, (b.data?.pins || []).length || 1);
+      const isClk = Boolean(b.data?.clock);
+      const pid = allocPortId(b.data?.name || (isClk ? 'clk' : 'in'), 'in');
+      portAliasMap[b.id] = pid;
+      if (b.data?.name) portAliasMap[b.data.name] = pid;
+      ports.push({
+        id: pid,
+        name: width > 1 ? `${pid}[${width - 1}:0]` : pid,
+        direction: 'input',
+        width,
+        type: inferIcePortType(pid, width, isClk),
+      });
+    } else if (b.type === 'basic.output') {
+      const width = Math.max(1, (b.data?.pins || []).length || 1);
+      const pid = allocPortId(b.data?.name || 'out', 'out');
+      portAliasMap[b.id] = pid;
+      if (b.data?.name) portAliasMap[b.data.name] = pid;
+      ports.push({
+        id: pid,
+        name: width > 1 ? `${pid}[${width - 1}:0]` : pid,
+        direction: 'output',
+        width,
+        type: inferIcePortType(pid, width, false),
+      });
+    } else if ((b.type === 'basic.constant' || b.type === 'basic.memory') && !b.data?.local) {
+      const paramName = allocPortId(b.data?.name || 'PARAM', 'PARAM');
+      const valStr = String(b.data?.value ?? '0').trim() || '0';
+      portAliasMap[b.id] = paramName;
+      if (b.data?.name) portAliasMap[b.data.name] = paramName;
+      parameters.push({
+        name: paramName,
+        type: /^\d+$/.test(valStr) ? 'number' : 'string',
+        defaultValue: /^\d+$/.test(valStr) ? Number(valStr) : valStr,
+        description: `Icestudio dependency parameter '${b.data?.name || paramName}'`,
+      });
+    }
+  }
+
+  const isTimerOrClock = /corazon|heart|timer|clk|pll|prescal|div/i.test(rawTitle);
+
+  // Fast path: Dependency wraps a single `basic.code` block + its I/O + constants
+  if (isSimpleDependency(blocks) || depth > 4) {
+    const codeBlk = blocks.find((b) => b.type === 'basic.code');
+    if (codeBlk) {
+      const rawIn = (codeBlk.data?.ports?.in || []).map((p) => {
+        const w = parseIcePortWidth(p);
+        const id = sanitizeVerilogIdentifier(p.name, 'in');
+        return { id, width: w, isClock: inferIcePortType(id, w) === 'clock' };
+      });
+      const rawOut = (codeBlk.data?.ports?.out || []).map((p) => ({
+        id: sanitizeVerilogIdentifier(p.name, 'out'),
+        width: parseIcePortWidth(p),
+      }));
+      const rawParams = (codeBlk.data?.params || []).map((p) => {
+        const pname = sanitizeVerilogIdentifier(p.name, 'P');
+        const matchingDepParam = parameters.find((dp) => dp.name === pname);
+        return {
+          name: pname,
+          defaultVal: matchingDepParam !== undefined ? String(matchingDepParam.defaultValue) : '0',
+        };
+      });
+
+      const codeInPorts =
+        rawIn.length > 0
+          ? rawIn
+          : ports
+              .filter((p) => p.direction === 'input')
+              .map((p) => ({ id: p.id, width: p.width, isClock: p.type === 'clock' }));
+      const codeOutPorts =
+        rawOut.length > 0
+          ? rawOut
+          : ports
+              .filter((p) => p.direction === 'output')
+              .map((p) => ({ id: p.id, width: p.width }));
+
+      // Ensure exposed ports match the compiled code block's exact port IDs
+      const mergedPorts: IpPort[] = [
+        ...codeInPorts.map((p) => ({
+          id: p.id,
+          name: p.width > 1 ? `${p.id}[${p.width - 1}:0]` : p.id,
+          direction: 'input' as const,
+          width: p.width,
+          type: inferIcePortType(p.id, p.width, p.isClock),
+        })),
+        ...codeOutPorts.map((p) => ({
+          id: p.id,
+          name: p.width > 1 ? `${p.id}[${p.width - 1}:0]` : p.id,
+          direction: 'output' as const,
+          width: p.width,
+          type: inferIcePortType(p.id, p.width, false),
+        })),
+      ];
+
+      // Remap wire aliases from dep I/O block IDs -> actual code block ports
+      for (const w of wires) {
+        if (portAliasMap[w.source.block]) {
+          portAliasMap[w.source.block] = sanitizeVerilogIdentifier(w.target.port, portAliasMap[w.source.block]);
+        }
+        if (portAliasMap[w.target.block]) {
+          portAliasMap[w.target.block] = sanitizeVerilogIdentifier(w.source.port, portAliasMap[w.target.block]);
+        }
+      }
+      for (const mp of mergedPorts) {
+        portAliasMap[mp.id] = mp.id;
+      }
+
+      const verilogCode = wrapIceCodeAsVerilogModule(
+        baseName,
+        codeBlk.data?.code || '',
+        codeInPorts,
+        codeOutPorts,
+        rawParams
+      );
+
+      return {
+        moduleName: baseName,
+        verilogCode,
+        ports: mergedPorts,
+        parameters: rawParams.map((rp) => ({
+          name: rp.name,
+          type: /^\d+$/.test(rp.defaultVal) ? 'number' : 'string',
+          defaultValue: /^\d+$/.test(rp.defaultVal) ? Number(rp.defaultVal) : rp.defaultVal,
+          description: `Icestudio parameter ${rp.name}`,
+        })),
+        portAliasMap,
+        helperModules: [],
+        isTimerOrClock,
+      };
+    }
+  }
+
+  // Structural composite dependency: compile sub-blocks & instantiate them in wrapper module
+  const mergedDeps = { ...rootDeps, ...(depJson.dependencies || {}) };
+  const helperModules: string[] = [];
+  const subBlockUnits = new Map<string, { unit: CompiledIceModule; instName: string }>();
+
+  for (const b of blocks) {
+    if (b.type === 'basic.code') {
+      const subName = `${baseName}_${sanitizeVerilogIdentifier(b.data?.name || b.id.slice(0, 6), 'sub')}`;
+      const inP = (b.data?.ports?.in || []).map((p) => {
+        const w = parseIcePortWidth(p);
+        const id = sanitizeVerilogIdentifier(p.name, 'in');
+        return { id, width: w, isClock: inferIcePortType(id, w) === 'clock' };
+      });
+      const outP = (b.data?.ports?.out || []).map((p) => ({
+        id: sanitizeVerilogIdentifier(p.name, 'out'),
+        width: parseIcePortWidth(p),
+      }));
+      const paramP = (b.data?.params || []).map((p) => ({
+        name: sanitizeVerilogIdentifier(p.name, 'P'),
+        defaultVal: '0',
+      }));
+      const subVer = wrapIceCodeAsVerilogModule(subName, b.data?.code || '', inP, outP, paramP);
+      const parsedSub = parseVerilogModule(subVer);
+      const alias: Record<string, string> = {};
+      for (const sp of parsedSub.ports) alias[sp.id] = sp.id;
+      const unit: CompiledIceModule = {
+        moduleName: parsedSub.moduleName || subName,
+        verilogCode: subVer,
+        ports: parsedSub.ports,
+        parameters: parsedSub.parameters,
+        portAliasMap: alias,
+        helperModules: [],
+        isTimerOrClock: false,
+      };
+      subBlockUnits.set(b.id, { unit, instName: `u_${sanitizeVerilogIdentifier(b.id.slice(0, 8), 's')}` });
+      helperModules.push(subVer);
+    } else if (mergedDeps[b.type]) {
+      const subUnit = compileDependencyToVerilog(b.type, mergedDeps[b.type], mergedDeps, usedModuleNames, depth + 1);
+      subBlockUnits.set(b.id, { unit: subUnit, instName: `u_${sanitizeVerilogIdentifier(b.id.slice(0, 8), 'd')}` });
+      helperModules.push(subUnit.verilogCode, ...subUnit.helperModules);
+    }
+  }
+
+  // Resolve internal wireless tunnels (outputLabel -> inputLabel) inside composite dependency
+  const effectiveWires = resolveIceLabelTunnels(blocks, wires);
+  const hasClockPort = ports.some((p) => p.type === 'clock');
+  let implicitClkId = ports.find((p) => p.type === 'clock')?.id;
+
+  const netDeclSet = new Set<string>();
+  const wireAssignments: string[] = [];
+  const sourceWireName = new Map<string, string>();
+  const targetWireName = new Map<string, string>();
+  const subParamBindings = new Map<string, Record<string, string>>();
+
+  effectiveWires.forEach((w, idx) => {
+    const srcBlk = blocks.find((b) => b.id === w.source.block);
+    const tgtBlk = blocks.find((b) => b.id === w.target.block);
+    if (!srcBlk || !tgtBlk) return;
+
+    if ((srcBlk.type === 'basic.constant' || srcBlk.type === 'basic.memory') && subBlockUnits.has(tgtBlk.id)) {
+      const sub = subBlockUnits.get(tgtBlk.id)!;
+      const mappedPort = sub.unit.portAliasMap[w.target.port] || sanitizeVerilogIdentifier(w.target.port, 'p');
+      if (sub.unit.parameters.some((p) => p.name === mappedPort)) {
+        const cur = subParamBindings.get(tgtBlk.id) || {};
+        cur[mappedPort] = String(srcBlk.data?.value ?? '0').trim() || '0';
+        subParamBindings.set(tgtBlk.id, cur);
+        return;
+      }
+    }
+
+    const srcKey = `${w.source.block}:${w.source.port}`;
+    let wName = sourceWireName.get(srcKey);
+    if (!wName) {
+      let width = 1;
+      if (srcBlk.type === 'basic.input') {
+        const pName = portAliasMap[srcBlk.id];
+        width = ports.find((p) => p.id === pName)?.width ?? 1;
+        wName = pName;
+      } else if (srcBlk.type === 'basic.constant') {
+        width = 32;
+        wName = `w_const_${idx}`;
+        netDeclSet.add(`  wire [31:0] ${wName} = ${String(srcBlk.data?.value ?? '0').trim() || '0'};`);
+      } else {
+        const sub = subBlockUnits.get(srcBlk.id);
+        const mappedPort = sub?.unit.portAliasMap[w.source.port] || sanitizeVerilogIdentifier(w.source.port, 'o');
+        width = sub?.unit.ports.find((p) => p.id === mappedPort)?.width ?? 1;
+        wName = `w_${idx}_${mappedPort}`;
+        netDeclSet.add(`  wire ${width > 1 ? `[${width - 1}:0] ` : ''}${wName};`);
+      }
+      sourceWireName.set(srcKey, wName);
+    }
+
+    if (tgtBlk.type === 'basic.output') {
+      const outPortId = portAliasMap[tgtBlk.id];
+      if (outPortId) wireAssignments.push(`  assign ${outPortId} = ${wName};`);
+    } else {
+      targetWireName.set(`${w.target.block}:${w.target.port}`, wName);
+    }
+  });
+
+  // Check if any sub-block has an unwired clock port; if so, expose/wire implicit `clk`
+  const subInsts: string[] = [];
+  for (const [blkId, { unit, instName }] of subBlockUnits.entries()) {
+    const bindings = subParamBindings.get(blkId) || {};
+    const pEntries = Object.entries(bindings).map(([k, v]) => `.${k}(${v})`);
+    const paramClause = pEntries.length > 0 ? ` #(${pEntries.join(', ')})` : '';
+    const conns = unit.ports.map((p) => {
+      if (p.direction === 'output') {
+        const foundKey = Object.keys(unit.portAliasMap).find((k) => unit.portAliasMap[k] === p.id) || p.id;
+        const w =
+          sourceWireName.get(`${blkId}:${p.id}`) ||
+          sourceWireName.get(`${blkId}:${foundKey}`) ||
+          '';
+        return `    .${p.id}(${w})`;
+      }
+      const aliasKeys = Object.keys(unit.portAliasMap).filter((k) => unit.portAliasMap[k] === p.id);
+      let connected = targetWireName.get(`${blkId}:${p.id}`);
+      if (!connected) {
+        for (const ak of aliasKeys) {
+          connected = targetWireName.get(`${blkId}:${ak}`);
+          if (connected) break;
+        }
+      }
+      if (!connected && p.type === 'clock') {
+        if (!hasClockPort && !implicitClkId) {
+          implicitClkId = allocPortId('clk', 'clk');
+          ports.unshift({
+            id: implicitClkId,
+            name: implicitClkId,
+            direction: 'input',
+            width: 1,
+            type: 'clock',
+          });
+        }
+        connected = implicitClkId || 'clk';
+      }
+      return `    .${p.id}(${connected || `${p.width}'d0`})`;
+    });
+    subInsts.push(`  ${unit.moduleName}${paramClause} ${instName} (\n${conns.join(',\n')}\n  );`);
+  }
+
+  const topPortDecls = ports.map((p) => {
+    const r = p.width > 1 ? `[${p.width - 1}:0] ` : '';
+    return `  ${p.direction === 'input' ? 'input  wire' : 'output wire'} ${r}${p.id}`;
+  });
+  const topParamHeader =
+    parameters.length > 0
+      ? ` #(\n${parameters.map((p) => `  parameter ${p.name} = ${p.defaultValue}`).join(',\n')}\n)`
+      : '';
+
+  const wrapperVerilog = `module ${baseName}${topParamHeader} (\n${
+    topPortDecls.length > 0 ? topPortDecls.join(',\n') : '  /* no ports */'
+  }\n);\n${Array.from(netDeclSet).join('\n')}\n${subInsts.join('\n\n')}\n${wireAssignments.join('\n')}\nendmodule`;
+
+  const uniqueHelpers = Array.from(new Set(helperModules));
+  return {
+    moduleName: baseName,
+    verilogCode: uniqueHelpers.length > 0 ? `${wrapperVerilog}\n\n${uniqueHelpers.join('\n\n')}` : wrapperVerilog,
+    ports,
+    parameters,
+    portAliasMap,
+    helperModules: uniqueHelpers,
+    isTimerOrClock,
+  };
+}
+
+function resolveIceLabelTunnels(
+  blocks: IceBlock[],
+  wires: IceProjectJson['design']['graph']['wires']
+): {
+  resolvedWires: IceProjectJson['design']['graph']['wires'];
+  resolvedNames: string[];
+} extends never
+  ? never
+  : IceProjectJson['design']['graph']['wires'] {
+  return resolveIceLabelTunnelsWithNames(blocks, wires).wires;
+}
+
+function resolveIceLabelTunnelsWithNames(
+  blocks: IceBlock[],
+  wires: IceProjectJson['design']['graph']['wires']
+): {
+  wires: IceProjectJson['design']['graph']['wires'];
+  tunnelNames: string[];
+} {
+  const outputLabels = new Map<string, IceBlock>();
+  const inputLabels = new Map<string, IceBlock>();
+  for (const b of blocks) {
+    if (b.type === 'basic.outputLabel') outputLabels.set(b.id, b);
+    else if (b.type === 'basic.inputLabel') inputLabels.set(b.id, b);
+  }
+
+  // Group drivers feeding each named outputLabel, and targets fed by each named inputLabel
+  const driversByName = new Map<string, Array<{ block: string; port: string }>>();
+  const targetsByName = new Map<string, Array<{ block: string; port: string }>>();
+  const directWires: IceProjectJson['design']['graph']['wires'] = [];
+
+  for (const w of wires) {
+    const isSrcLabel = inputLabels.has(w.source.block);
+    const isTgtLabel = outputLabels.has(w.target.block);
+
+    if (isTgtLabel) {
+      const lblName = (outputLabels.get(w.target.block)?.data?.name || 'label').trim();
+      const list = driversByName.get(lblName) || [];
+      list.push(w.source);
+      driversByName.set(lblName, list);
+      continue;
+    }
+
+    if (isSrcLabel) {
+      const lblName = (inputLabels.get(w.source.block)?.data?.name || 'label').trim();
+      const list = targetsByName.get(lblName) || [];
+      list.push(w.target);
+      targetsByName.set(lblName, list);
+      continue;
+    }
+
+    directWires.push(w);
+  }
+
+  const tunnelNames: string[] = [];
+  for (const [name, drivers] of driversByName.entries()) {
+    const targets = targetsByName.get(name) || [];
+    if (drivers.length > 0 && targets.length > 0) {
+      tunnelNames.push(name);
+      const primaryDriver = drivers[0];
+      for (const tgt of targets) {
+        directWires.push({ source: primaryDriver, target: tgt });
+      }
+    }
+  }
+
+  return { wires: directWires, tunnelNames };
+}
+
+function isValidEcp5Ball(coord: string): boolean {
+  return /^[A-T](?:[1-9]|1[0-6])$/i.test(coord.trim());
+}
+
+const SAFE_COLORLIGHT_OUTPUT_POOL = ['T6', 'C4', 'D4', 'E4', 'D3', 'E3', 'F4', 'P12', 'G3', 'H4', 'N5', 'N3', 'P3', 'P4', 'M4', 'N1'];
+const SAFE_COLORLIGHT_INPUT_POOL = ['M13', 'P11', 'R7', 'P12', 'T3', 'R4', 'L4', 'L5'];
+
+function spreadOverlappingNodes(nodes: CanvasNode[]): void {
+  const MIN_DX = 350;
+  const MIN_DY = 165;
+  // Iterative deterministic separation preserving relative order
+  for (let pass = 0; pass < 6; pass++) {
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const a = nodes[i];
+        const b = nodes[j];
+        const dx = Math.abs(a.x - b.x);
+        const dy = Math.abs(a.y - b.y);
+        if (dx < MIN_DX && dy < MIN_DY) {
+          if (dx >= dy) {
+            if (b.x >= a.x) b.x = a.x + MIN_DX;
+            else a.x = b.x + MIN_DX;
+          } else {
+            if (b.y >= a.y) b.y = a.y + MIN_DY;
+            else a.y = b.y + MIN_DY;
+          }
+        }
+      }
+    }
+  }
+}
+
+export function migrateIceToEcp5WithReport(
+  summary: ParsedIceSummary,
+  opts: IceMigrationOptions
+): IceMigrationReport {
   const json = summary.rawJson;
   const board = COLORLIGHT_BOARDS[opts.targetRevision];
-  const baseName = summary.filename.replace(/\.ice$/i, '');
 
-  // If this .ice file was exported from MY FPGA STUDIO, restore exact node/wire topology cleanly
+  // Exact restore for projects exported natively from MY FPGA STUDIO
   if (json.ecp5_extensions && json.design.graph.blocks.every((b) => b.type.startsWith('ecp5.'))) {
     const restoredNodes: CanvasNode[] = json.design.graph.blocks.map((b) => {
       const paramObj: Record<string, string | number | boolean> = {};
@@ -178,7 +900,7 @@ export function migrateIceToEcp5Project(summary: ParsedIceSummary, opts: IceMigr
       targetPortId: w.target.port,
     }));
 
-    return {
+    const project: FpgaProject = {
       id: `ice_${Date.now()}`,
       name: summary.filename,
       filename: summary.filename,
@@ -205,99 +927,482 @@ export function migrateIceToEcp5Project(summary: ParsedIceSummary, opts: IceMigr
       },
       buildReport: createIdleBuildReport(50.0),
     };
+
+    return {
+      project,
+      importedNodeCount: restoredNodes.length,
+      resolvedTunnels: [],
+      implicitClockTargets: 0,
+      pllInjected: false,
+      preservedPins: project.pins.map((p) => `${p.signalName}→${p.physicalPin}`),
+      remappedPins: [],
+      warnings: [],
+    };
   }
 
-  // Otherwise, perform intelligent iCE40 -> Colorlight 5A-75E ECP5 schematic migration
-  const targetFreq = opts.clockMode === 'pll_100m' ? 100.0 : opts.clockMode === 'pll_50m' ? 50.0 : 25.0;
-  const codeBlock = json.design.graph.blocks.find((b) => b.type === 'basic.code');
-  const topLabel = codeBlock?.data?.name || baseName;
+  // =========================================================================
+  // REAL 1:1 ICESTUDIO (.ice) -> ECP5 GRAPH COMPILER (ZERO INVENTED LOGIC)
+  // =========================================================================
+  const blocks = json.design.graph.blocks || [];
+  const rawWires = json.design.graph.wires || [];
+  const deps = json.dependencies || {};
+  const isColorlightSource = /colorlight/i.test(json.design.board || '');
 
-  const nodes: CanvasNode[] = [
-    {
-      id: 'mig-board',
-      blockId: 'board_colorlight_5a75e',
-      instanceName: 'BOARD_5A75E',
-      x: 40,
-      y: 120,
-      parameterValues: { OSC_FREQ_MHZ: 25 },
-    },
-    {
-      id: 'mig-j19',
-      blockId: 'j19_inputs',
-      instanceName: 'J19_IN',
-      x: 40,
-      y: 320,
-      parameterValues: { PULL_MODE: 'UP' },
-    },
-    ...(opts.clockMode !== 'direct_25m'
-      ? [
+  const { wires: resolvedIceWires, tunnelNames } = resolveIceLabelTunnelsWithNames(blocks, rawWires);
+
+  // Normalize layout bounding box from Icestudio pixels into spacious Canvas coordinates
+  const activePosBlocks = blocks.filter(
+    (b) => b.type !== 'basic.info' && b.type !== 'basic.inputLabel' && b.type !== 'basic.outputLabel'
+  );
+  const minX = activePosBlocks.reduce((m, b) => Math.min(m, b.position?.x ?? 0), Infinity);
+  const minY = activePosBlocks.reduce((m, b) => Math.min(m, b.position?.y ?? 0), Infinity);
+  const baseOffsetX = Number.isFinite(minX) ? minX : 0;
+  const baseOffsetY = Number.isFinite(minY) ? minY : 0;
+
+  const nodes: CanvasNode[] = [];
+  const pins: PinAssignment[] = [];
+  const usedSignals = new Set<string>();
+  const usedPins = new Set<string>();
+  const preservedPins: string[] = [];
+  const remappedPins: Array<{ signal: string; fromPin: string; toPin: string; reason: string }> = [];
+  const warnings: string[] = [];
+
+  const allocSignalName = (desired: string, fallback: string): string => {
+    const clean = sanitizeVerilogIdentifier(desired.toLowerCase(), fallback);
+    if (!usedSignals.has(clean)) {
+      usedSignals.add(clean);
+      return clean;
+    }
+    let idx = 1;
+    while (usedSignals.has(`${clean}_${idx}`)) idx++;
+    const unique = `${clean}_${idx}`;
+    usedSignals.add(unique);
+    return unique;
+  };
+
+  const allocPhysicalPin = (
+    preferred: string | undefined,
+    dir: 'INPUT' | 'OUTPUT',
+    isClock: boolean,
+    sigName: string
+  ): string => {
+    const cleanPref = (preferred || '').trim().toUpperCase();
+    if (isColorlightSource && isValidEcp5Ball(cleanPref) && !usedPins.has(cleanPref)) {
+      usedPins.add(cleanPref);
+      preservedPins.push(`${sigName}→${cleanPref}`);
+      return cleanPref;
+    }
+    if (isClock && !usedPins.has(board.oscPin)) {
+      usedPins.add(board.oscPin);
+      if (cleanPref !== board.oscPin) {
+        remappedPins.push({
+          signal: sigName,
+          fromPin: cleanPref || 'unassigned',
+          toPin: board.oscPin,
+          reason: `Mapped clock pin to Colorlight ${opts.targetRevision} 25MHz OSC (${board.oscPin})`,
+        });
+      }
+      return board.oscPin;
+    }
+    const pool = dir === 'OUTPUT' ? SAFE_COLORLIGHT_OUTPUT_POOL : SAFE_COLORLIGHT_INPUT_POOL;
+    const picked = pool.find((p) => !usedPins.has(p)) || 'T6';
+    usedPins.add(picked);
+    remappedPins.push({
+      signal: sigName,
+      fromPin: cleanPref || 'unassigned',
+      toPin: picked,
+      reason: cleanPref
+        ? isColorlightSource
+          ? `Pin '${cleanPref}' already used; reassigned to ${picked}`
+          : `Converted ${json.design.board || 'source'} pin '${cleanPref}' to Colorlight ${picked}`
+        : `Unassigned pin in .ice; auto-assigned to Colorlight ${picked}`,
+    });
+    return picked;
+  };
+
+  // Track port aliasing per node so top-level .ice wires bind accurately
+  const nodePortAliases = new Map<string, Record<string, string>>();
+  const usedModuleNames = new Set<string>();
+
+  for (const b of blocks) {
+    if (b.type === 'basic.info' || b.type === 'basic.inputLabel' || b.type === 'basic.outputLabel') {
+      continue;
+    }
+
+    const x = Math.round(((b.position?.x ?? 0) - baseOffsetX) * 1.65) + 60;
+    const y = Math.round(((b.position?.y ?? 0) - baseOffsetY) * 1.35) + 60;
+
+    // 1. Physical / Clock Input Block
+    if (b.type === 'basic.input') {
+      const pinEntries = b.data?.pins && b.data.pins.length > 0 ? b.data.pins : [{ name: b.data?.name || 'in', value: '' }];
+      const width = pinEntries.length;
+      const isClk = Boolean(b.data?.clock);
+      const baseSig = b.data?.name || (isClk ? 'clk_25m' : 'in');
+      const sigList: string[] = [];
+
+      pinEntries.forEach((pe, idx) => {
+        const desiredSig = width > 1 ? `${baseSig}_${idx}` : baseSig;
+        const sigName = allocSignalName(desiredSig, 'in');
+        const physPin = allocPhysicalPin(pe.value, 'INPUT', isClk && idx === 0, sigName);
+        sigList.push(sigName);
+        pins.push({
+          id: `pin_${b.id}_${idx}`,
+          signalName: sigName,
+          physicalPin: physPin,
+          ioStandard: 'LVCMOS33',
+          direction: 'INPUT',
+          pullMode: isClk ? 'NONE' : 'UP',
+          bufferType: isClk ? 'Direct (25MHz OSC)' : 'Direct (Icestudio Input)',
+          connector: isClk ? 'OSC' : 'GPIO',
+        });
+      });
+
+      const primaryPin = pins[pins.length - sigList.length]?.physicalPin || 'M13';
+      nodes.push({
+        id: b.id,
+        blockId: 'ice_input_pin',
+        instanceName: sigList[0],
+        titleOverride: `${isClk ? 'CLK' : 'IN'}: ${b.data?.name || sigList[0]} [${primaryPin}]`,
+        colorThemeOverride: 'teal',
+        symbolKeyOverride: isClk ? 'sine_wave' : 'pullup_switch',
+        portsOverride: [
           {
-            id: 'mig-pll',
-            blockId: 'ecppll',
-            instanceName: 'sys_clk_pll',
-            x: 400,
-            y: 100,
-            parameterValues: { CLKI_DIV: 1, CLKFB_DIV: 24, CLKOP_DIV: opts.clockMode === 'pll_100m' ? 6 : 12 },
+            id: 'out',
+            name: width > 1 ? `out[${width - 1}:0]` : 'out',
+            direction: 'output',
+            width,
+            type: isClk ? 'clock' : width > 1 ? 'bus' : 'bit',
           },
-        ]
-      : []),
-    {
-      id: 'mig-top',
-      blockId: 'top_logic_blinky_uart',
-      instanceName: topLabel,
-      titleOverride: `TOP_LOGIC: ${topLabel}`,
-      x: opts.clockMode !== 'direct_25m' ? 760 : 400,
-      y: 80,
-      parameterValues: { CLK_FREQ_HZ: targetFreq * 1_000_000, BAUD_RATE: 115200 },
-      customVerilog: codeBlock?.data?.code,
-    },
-    {
-      id: 'mig-ebr',
-      blockId: 'dp16kd_bram_4k',
-      instanceName: 'DP16KD_EBR',
-      x: opts.clockMode !== 'direct_25m' ? 760 : 400,
-      y: 340,
-      parameterValues: { ADDR_WIDTH: 10, DATA_WIDTH: 32 },
-    },
-    {
-      id: 'mig-j20',
-      blockId: 'j20_outputs',
-      instanceName: 'J20_OUT',
-      x: opts.clockMode !== 'direct_25m' ? 1140 : 760,
-      y: 120,
-      parameterValues: { DRIVE_MA: '8' },
-    },
-  ];
+        ],
+        x,
+        y,
+        parameterValues: {
+          SIGNAL: sigList[0],
+          SIGNALS: sigList.join(','),
+          PIN: primaryPin,
+          CLOCK: isClk,
+        },
+      });
+      nodePortAliases.set(b.id, { out: 'out', out0: 'out' });
+      continue;
+    }
 
-  const wires: CanvasWire[] =
-    opts.clockMode !== 'direct_25m'
-      ? [
-          { id: 'mw1', sourceNodeId: 'mig-board', sourcePortId: 'clk_25m', targetNodeId: 'mig-pll', targetPortId: 'clki' },
-          { id: 'mw2', sourceNodeId: 'mig-board', sourcePortId: 'rst_n', targetNodeId: 'mig-pll', targetPortId: 'rst_n' },
-          { id: 'mw3', sourceNodeId: 'mig-pll', sourcePortId: 'clkop', targetNodeId: 'mig-top', targetPortId: 'clk_50m' },
-          { id: 'mw4', sourceNodeId: 'mig-pll', sourcePortId: 'clkop', targetNodeId: 'mig-ebr', targetPortId: 'clka' },
-          { id: 'mw5', sourceNodeId: 'mig-board', sourcePortId: 'rst_n', targetNodeId: 'mig-top', targetPortId: 'rst_n' },
-          { id: 'mw6', sourceNodeId: 'mig-j19', sourcePortId: 'uart_rx_pin', targetNodeId: 'mig-top', targetPortId: 'uart_rx' },
-          { id: 'mw7', sourceNodeId: 'mig-top', sourcePortId: 'led_status', targetNodeId: 'mig-j20', targetPortId: 'led_in' },
-          { id: 'mw8', sourceNodeId: 'mig-top', sourcePortId: 'uart_tx', targetNodeId: 'mig-j20', targetPortId: 'uart_tx_in' },
-        ]
-      : [
-          { id: 'mw1', sourceNodeId: 'mig-board', sourcePortId: 'clk_25m', targetNodeId: 'mig-top', targetPortId: 'clk_50m' },
-          { id: 'mw2', sourceNodeId: 'mig-board', sourcePortId: 'clk_25m', targetNodeId: 'mig-ebr', targetPortId: 'clka' },
-          { id: 'mw3', sourceNodeId: 'mig-board', sourcePortId: 'rst_n', targetNodeId: 'mig-top', targetPortId: 'rst_n' },
-          { id: 'mw4', sourceNodeId: 'mig-j19', sourcePortId: 'uart_rx_pin', targetNodeId: 'mig-top', targetPortId: 'uart_rx' },
-          { id: 'mw5', sourceNodeId: 'mig-top', sourcePortId: 'led_status', targetNodeId: 'mig-j20', targetPortId: 'led_in' },
-          { id: 'mw6', sourceNodeId: 'mig-top', sourcePortId: 'uart_tx', targetNodeId: 'mig-j20', targetPortId: 'uart_tx_in' },
-        ];
+    // 2. Physical Output Block (e.g. LED)
+    if (b.type === 'basic.output') {
+      const pinEntries = b.data?.pins && b.data.pins.length > 0 ? b.data.pins : [{ name: b.data?.name || 'led', value: '' }];
+      const width = pinEntries.length;
+      const baseSig = b.data?.name || 'out';
+      const sigList: string[] = [];
 
-  const basePins = getDefaultPinsForRevision(opts.targetRevision);
-  const pins: PinAssignment[] = opts.autoLpfHub75 ? basePins : basePins.slice(0, 5);
+      pinEntries.forEach((pe, idx) => {
+        const desiredSig = width > 1 ? `${baseSig}_${idx}` : baseSig;
+        const sigName = allocSignalName(desiredSig, 'out');
+        const physPin = allocPhysicalPin(pe.value, 'OUTPUT', false, sigName);
+        sigList.push(sigName);
+        const hubMatch = ['C4', 'D4', 'E4', 'D3', 'E3', 'F4'].includes(physPin);
+        pins.push({
+          id: `pin_${b.id}_${idx}`,
+          signalName: sigName,
+          physicalPin: physPin,
+          ioStandard: 'LVCMOS33',
+          direction: 'OUTPUT',
+          pullMode: 'NONE',
+          bufferType: hubMatch ? 'Buffered (74HC245)' : physPin === 'T6' ? 'Direct (LED1)' : 'Direct (Icestudio Output)',
+          connector: hubMatch ? 'J1' : 'LED/GPIO',
+          isHub75: hubMatch,
+        });
+      });
 
-  return {
+      const primaryPin = pins[pins.length - sigList.length]?.physicalPin || 'T6';
+      nodes.push({
+        id: b.id,
+        blockId: 'ice_output_pin',
+        instanceName: sigList[0],
+        titleOverride: `OUT: ${b.data?.name || sigList[0]} [${primaryPin}]`,
+        colorThemeOverride: 'teal',
+        symbolKeyOverride: 'serial_led',
+        portsOverride: [
+          {
+            id: 'in',
+            name: width > 1 ? `in[${width - 1}:0]` : 'in',
+            direction: 'input',
+            width,
+            type: width > 1 ? 'bus' : 'bit',
+          },
+        ],
+        x,
+        y,
+        parameterValues: {
+          SIGNAL: sigList[0],
+          SIGNALS: sigList.join(','),
+          PIN: primaryPin,
+        },
+      });
+      nodePortAliases.set(b.id, { in: 'in', in0: 'in' });
+      continue;
+    }
+
+    // 3. Constant / Parameter Block
+    if (b.type === 'basic.constant' || b.type === 'basic.memory') {
+      const val = String(b.data?.value ?? b.data?.list ?? '0').trim() || '0';
+      const instName = allocSignalName(b.data?.name || `const_${val}`, 'const');
+      nodes.push({
+        id: b.id,
+        blockId: 'ice_constant',
+        instanceName: instName,
+        titleOverride: `CONST: ${b.data?.name ? `${b.data.name} = ` : ''}${val}`,
+        colorThemeOverride: 'gold',
+        symbolKeyOverride: 'chip_logic',
+        portsOverride: [{ id: 'constant-out', name: val, direction: 'output', width: 32, type: 'bus' }],
+        x,
+        y,
+        parameterValues: { VALUE: val },
+      });
+      nodePortAliases.set(b.id, { 'constant-out': 'constant-out', 'memory-out': 'constant-out', out: 'constant-out' });
+      continue;
+    }
+
+    // 4. Inline Verilog `basic.code` Block
+    if (b.type === 'basic.code') {
+      const rawTitle = b.data?.name || `ice_code_${nodes.length + 1}`;
+      let modName = sanitizeVerilogIdentifier(rawTitle.toLowerCase(), 'ice_code');
+      while (usedModuleNames.has(modName)) modName = `${modName}_m`;
+      usedModuleNames.add(modName);
+
+      const inPorts = (b.data?.ports?.in || []).map((p) => {
+        const w = parseIcePortWidth(p);
+        const id = sanitizeVerilogIdentifier(p.name, 'in');
+        return { id, width: w, isClock: inferIcePortType(id, w) === 'clock' };
+      });
+      const outPorts = (b.data?.ports?.out || []).map((p) => ({
+        id: sanitizeVerilogIdentifier(p.name, 'out'),
+        width: parseIcePortWidth(p),
+      }));
+      const paramList = (b.data?.params || []).map((p) => ({
+        name: sanitizeVerilogIdentifier(p.name, 'P'),
+        defaultVal: '0',
+      }));
+
+      const verilog = wrapIceCodeAsVerilogModule(modName, b.data?.code || '', inPorts, outPorts, paramList);
+      const parsedMod = parseVerilogModule(verilog);
+      const aliases: Record<string, string> = {};
+      for (const p of parsedMod.ports) aliases[p.id] = p.id;
+      for (const p of parsedMod.parameters) aliases[p.name] = p.name;
+
+      const paramDefaults: Record<string, string | number | boolean> = {};
+      for (const p of parsedMod.parameters) paramDefaults[p.name] = p.defaultValue;
+
+      nodes.push({
+        id: b.id,
+        blockId: 'ice_module',
+        instanceName: allocSignalName(b.data?.name || modName, 'u'),
+        titleOverride: rawTitle,
+        colorThemeOverride: 'orange',
+        symbolKeyOverride: 'chip_logic',
+        portsOverride: parsedMod.ports,
+        x,
+        y,
+        parameterValues: paramDefaults,
+        customVerilog: verilog,
+      });
+      nodePortAliases.set(b.id, aliases);
+      continue;
+    }
+
+    // 5. Icestudio Dependency Block (DFF, Not, Heartbeat, Gates, etc.)
+    const dep = deps[b.type];
+    if (dep) {
+      const compiled = compileDependencyToVerilog(b.type, dep, deps, usedModuleNames);
+      const title = dep.package?.name || b.data?.name || b.type;
+      const paramDefaults: Record<string, string | number | boolean> = {};
+      for (const p of compiled.parameters) paramDefaults[p.name] = p.defaultValue;
+
+      nodes.push({
+        id: b.id,
+        blockId: 'ice_module',
+        instanceName: allocSignalName(b.data?.name || title, 'u'),
+        titleOverride: title,
+        colorThemeOverride: compiled.isTimerOrClock ? 'gold' : 'orange',
+        symbolKeyOverride: compiled.isTimerOrClock ? 'pulse_pwm' : 'chip_logic',
+        portsOverride: compiled.ports,
+        x,
+        y,
+        parameterValues: paramDefaults,
+        customVerilog: compiled.verilogCode,
+      });
+      nodePortAliases.set(b.id, compiled.portAliasMap);
+      continue;
+    }
+
+    // 6. Unknown external block missing from dependencies
+    warnings.push(`Block '${b.type}' (${b.id}) has no definition inside .ice dependencies; emitted stub module.`);
+    nodes.push({
+      id: b.id,
+      blockId: 'ice_module',
+      instanceName: allocSignalName(b.data?.name || b.type, 'ext'),
+      titleOverride: b.data?.name || b.type,
+      colorThemeOverride: 'brown',
+      symbolKeyOverride: 'chip_logic',
+      portsOverride: [
+        { id: 'in', name: 'in', direction: 'input', width: 1, type: 'bit' },
+        { id: 'out', name: 'out', direction: 'output', width: 1, type: 'bit' },
+      ],
+      x,
+      y,
+      parameterValues: {},
+      customVerilog: `module ${sanitizeVerilogIdentifier(b.type, 'stub')} (\n  input  wire in,\n  output wire out\n);\n  assign out = in;\nendmodule`,
+    });
+    nodePortAliases.set(b.id, { in: 'in', out: 'out' });
+  }
+
+  // Spread any nodes that overlap due to tight Icestudio bounding boxes
+  spreadOverlappingNodes(nodes);
+
+  // Convert real resolved wires (including resolved outputLabel -> inputLabel tunnels)
+  const wires: CanvasWire[] = [];
+  const wireSeen = new Set<string>();
+
+  resolvedIceWires.forEach((w, idx) => {
+    const srcNode = nodes.find((n) => n.id === w.source.block);
+    const tgtNode = nodes.find((n) => n.id === w.target.block);
+    if (!srcNode || !tgtNode) return;
+
+    const srcAliases = nodePortAliases.get(srcNode.id) || {};
+    const tgtAliases = nodePortAliases.get(tgtNode.id) || {};
+    const mappedSrc = srcAliases[w.source.port] || sanitizeVerilogIdentifier(w.source.port, 'out');
+    const mappedTgt = tgtAliases[w.target.port] || sanitizeVerilogIdentifier(w.target.port, 'in');
+
+    const dedupeKey = `${srcNode.id}:${mappedSrc}->${tgtNode.id}:${mappedTgt}`;
+    if (wireSeen.has(dedupeKey)) return;
+    wireSeen.add(dedupeKey);
+
+    wires.push({
+      id: `iw_${idx}`,
+      sourceNodeId: srcNode.id,
+      sourcePortId: mappedSrc,
+      targetNodeId: tgtNode.id,
+      targetPortId: mappedTgt,
+    });
+  });
+
+  // Detect Icestudio implicit global clock pins (clock ports that were left unwired in .ice)
+  const unwiredClockTargets: Array<{ nodeId: string; portId: string }> = [];
+  for (const node of nodes) {
+    if (node.blockId === 'ice_input_pin' || node.blockId === 'ice_output_pin' || node.blockId === 'ice_constant') continue;
+    const ports = node.portsOverride || [];
+    for (const p of ports) {
+      if (p.direction === 'input' && p.type === 'clock') {
+        const alreadyWired = wires.some((w) => w.targetNodeId === node.id && w.targetPortId === p.id);
+        if (!alreadyWired) {
+          unwiredClockTargets.push({ nodeId: node.id, portId: p.id });
+        }
+      }
+    }
+  }
+
+  const targetFreq = opts.clockMode === 'pll_100m' ? 100.0 : opts.clockMode === 'pll_50m' ? 50.0 : 25.0;
+  let pllInjected = false;
+
+  if (unwiredClockTargets.length > 0 || opts.clockMode !== 'direct_25m') {
+    let clkSourceNode = nodes.find(
+      (n) => n.blockId === 'ice_input_pin' && Boolean(n.parameterValues?.CLOCK)
+    );
+    if (!clkSourceNode && unwiredClockTargets.length > 0) {
+      const clkSig = allocSignalName('clk_25m', 'clk');
+      const clkPin = allocPhysicalPin(board.oscPin, 'INPUT', true, clkSig);
+      pins.unshift({
+        id: `pin_sysclk`,
+        signalName: clkSig,
+        physicalPin: clkPin,
+        ioStandard: 'LVCMOS33',
+        direction: 'INPUT',
+        pullMode: 'NONE',
+        bufferType: 'Direct (25MHz OSC)',
+        connector: 'OSC',
+      });
+      // Shift existing schematic nodes right so the implicit clock block sits cleanly on the left
+      const shiftX = opts.clockMode !== 'direct_25m' ? 700 : 360;
+      for (const existing of nodes) existing.x += shiftX;
+      clkSourceNode = {
+        id: 'ice-sys-clk',
+        blockId: 'ice_input_pin',
+        instanceName: clkSig,
+        titleOverride: `CLK: ${clkSig} [${clkPin}]`,
+        colorThemeOverride: 'teal',
+        symbolKeyOverride: 'sine_wave',
+        portsOverride: [{ id: 'out', name: 'out', direction: 'output', width: 1, type: 'clock' }],
+        x: 40,
+        y: Math.max(80, Math.round((nodes[0]?.y || 180) + 40)),
+        parameterValues: { SIGNAL: clkSig, SIGNALS: clkSig, PIN: clkPin, CLOCK: true },
+      };
+      nodes.unshift(clkSourceNode);
+    }
+
+    if (clkSourceNode && opts.clockMode !== 'direct_25m') {
+      // Only add ecppll if user explicitly selected 50 MHz or 100 MHz PLL mode
+      const pllNode: CanvasNode = {
+        id: 'ice-sys-pll',
+        blockId: 'ecppll',
+        instanceName: 'sys_clk_pll',
+        x: clkSourceNode.x + 340,
+        y: clkSourceNode.y,
+        parameterValues: {
+          CLKI_DIV: 1,
+          CLKFB_DIV: 24,
+          CLKOP_DIV: opts.clockMode === 'pll_100m' ? 6 : 12,
+        },
+      };
+      nodes.push(pllNode);
+      pllInjected = true;
+      wires.push({
+        id: `iw_clk_pll`,
+        sourceNodeId: clkSourceNode.id,
+        sourcePortId: 'out',
+        targetNodeId: pllNode.id,
+        targetPortId: 'clki',
+      });
+      unwiredClockTargets.forEach((tgt, idx) => {
+        wires.push({
+          id: `iw_sysclk_${idx}`,
+          sourceNodeId: pllNode.id,
+          sourcePortId: 'clkop',
+          targetNodeId: tgt.nodeId,
+          targetPortId: tgt.portId,
+        });
+      });
+    } else if (clkSourceNode) {
+      unwiredClockTargets.forEach((tgt, idx) => {
+        wires.push({
+          id: `iw_sysclk_${idx}`,
+          sourceNodeId: clkSourceNode!.id,
+          sourcePortId: 'out',
+          targetNodeId: tgt.nodeId,
+          targetPortId: tgt.portId,
+        });
+      });
+    }
+  }
+
+  // Optional HUB75 buffer LPF reservation (only if explicitly toggled by user)
+  if (opts.autoLpfHub75) {
+    const defaultPins = getDefaultPinsForRevision(opts.targetRevision).filter((p) => p.isHub75);
+    for (const hp of defaultPins) {
+      if (!usedPins.has(hp.physicalPin) && !usedSignals.has(hp.signalName)) {
+        usedPins.add(hp.physicalPin);
+        usedSignals.add(hp.signalName);
+        pins.push(hp);
+      }
+    }
+  }
+
+  const project: FpgaProject = {
     id: `ice_${Date.now()}`,
     name: summary.filename,
     filename: summary.filename,
-    description: json.package?.description || `Migrated from ${summary.sourceBoard} (${summary.blockCount} blocks, ${summary.wireCount} wires)`,
+    description:
+      json.package?.description ||
+      summary.infoNotes[0] ||
+      `Imported 1:1 from ${summary.sourceBoard} (${nodes.length} blocks, ${wires.length} wires)`,
     boardRevision: opts.targetRevision,
     hub75BufferBypassed: false,
     accentTheme: 'teal',
@@ -320,4 +1425,23 @@ export function migrateIceToEcp5Project(summary: ParsedIceSummary, opts: IceMigr
     },
     buildReport: createIdleBuildReport(targetFreq),
   };
+
+  return {
+    project,
+    importedNodeCount: nodes.length,
+    resolvedTunnels: tunnelNames,
+    implicitClockTargets: unwiredClockTargets.length,
+    pllInjected,
+    preservedPins,
+    remappedPins,
+    warnings,
+  };
+}
+
+export function migrateIceToEcp5Project(summary: ParsedIceSummary, opts: IceMigrationOptions): FpgaProject {
+  return migrateIceWithReportSafe(summary, opts);
+}
+
+function migrateIceWithReportSafe(summary: ParsedIceSummary, opts: IceMigrationOptions): FpgaProject {
+  return migrateIceToEcp5WithReport(summary, opts).project;
 }

@@ -8,6 +8,7 @@ import { FpgaProject, IpBlockDefinition } from '../src/types/fpga';
 import { buildProjectSourceBundle, generateLpfContent, generateTopVerilog } from '../src/utils/codeGenerators';
 import { verifyProjectPreflight } from '../src/utils/rtlVerifier';
 import { parseToolchainLogs, parseVerilogModule, rewriteVerilogModuleName, sanitizeVerilogIdentifier } from '../src/utils/verilogParser';
+import { SAMPLE_ICE_FILES, migrateIceToEcp5WithReport, parseIceFile } from '../src/utils/iceParser';
 
 describe('Verilog-2001 Parser & Toolchain Log Parser', () => {
   it('parses ANSI module parameters, bus widths, and directions accurately', () => {
@@ -293,3 +294,123 @@ describe('SQLite + DrizzleORM Persistence & Express API Integration', () => {
     expect(delIp.status).toBe(200);
   });
 });
+
+describe('Icestudio (.ice) Real 1:1 Parser & Dependency Verilog Compiler', () => {
+  it('imports 03. Ring of four DFFs.ice faithfully without fabricating UART, EBR, or unused PLL blocks', () => {
+    const sample = SAMPLE_ICE_FILES['03. Ring of four DFFs.ice'];
+    const parsed = parseIceFile(sample.filename, JSON.stringify(sample.json));
+
+    expect(parsed.dependencyNames).toEqual(['Biestable D (load)', 'Not', 'Corazon_ms']);
+    expect(parsed.labelTunnels.sort()).toEqual(['loop', 'tic']);
+    expect(parsed.infoNotes[0]).toContain('ring of four D flip-flops');
+
+    const report = migrateIceToEcp5WithReport(parsed, {
+      targetRevision: 'v6.0',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    });
+
+    const proj = report.project;
+    // Exact blocks: 1 implicit clk_25m + 4 DFF + 4 LED + 1 Not + 1 Constant(500) + 1 Corazon_ms = 12 nodes
+    expect(proj.nodes).toHaveLength(12);
+    expect(proj.nodes.some((n) => n.blockId === 'dp16kd_bram_4k')).toBe(false);
+    expect(proj.nodes.some((n) => n.blockId === 'j19_inputs')).toBe(false);
+    expect(proj.nodes.some((n) => n.blockId === 'ecppll')).toBe(false);
+
+    // Tunnels `loop` and `tic` resolved into direct electrical nets
+    expect(report.resolvedTunnels.sort()).toEqual(['loop', 'tic']);
+    // 4 DFFs + 1 Heartbeat have implicit global clock wired to clk_25m [P6]
+    expect(report.implicitClockTargets).toBe(5);
+    expect(report.preservedPins).toContain('led→T6');
+
+    // Verify full generated Verilog bundle & LPF pass Pre-Flight cleanly
+    const preflight = verifyProjectPreflight(proj);
+    const errors = preflight.diagnostics.filter((d) => d.severity === 'error');
+    expect(errors, `Preflight errors: ${JSON.stringify(errors)}`).toEqual([]);
+    expect(preflight.passed).toBe(true);
+    expect(preflight.generatedFiles['top.v']).toContain('.ms(500)');
+    expect(preflight.generatedFiles['top.v']).toContain('assign led =');
+  });
+
+  it('compiles UUID-ported nested composite dependencies cleanly into synthesizable Verilog', () => {
+    const compositeIce = JSON.stringify({
+      version: '1.2',
+      package: { name: 'Double_Not_Test', description: 'Nested dependency test' },
+      design: {
+        board: 'ColorLight-5A-75E-V8',
+        graph: {
+          blocks: [
+            { id: 'in-1', type: 'basic.input', position: { x: 40, y: 100 }, data: { name: 'BTN', pins: [{ value: 'M13' }] } },
+            { id: 'comp-1', type: 'dep_double_not', position: { x: 240, y: 100 }, data: {} },
+            { id: 'out-1', type: 'basic.output', position: { x: 460, y: 100 }, data: { name: 'LED', pins: [{ value: 'T6' }] } },
+          ],
+          wires: [
+            { source: { block: 'in-1', port: 'out' }, target: { block: 'comp-1', port: 'uuid-pin-in' } },
+            { source: { block: 'comp-1', port: 'uuid-pin-out' }, target: { block: 'out-1', port: 'in' } },
+          ],
+        },
+      },
+      dependencies: {
+        dep_not: {
+          version: '1.2',
+          package: { name: 'InvGate' },
+          design: {
+            board: 'ColorLight-5A-75E-V8',
+            graph: {
+              blocks: [
+                { id: 'a', type: 'basic.input', position: { x: 0, y: 0 }, data: { name: 'a' } },
+                { id: 'y', type: 'basic.output', position: { x: 200, y: 0 }, data: { name: 'y' } },
+                {
+                  id: 'c',
+                  type: 'basic.code',
+                  position: { x: 100, y: 0 },
+                  data: { code: 'assign y = ~a;', ports: { in: [{ name: 'a' }], out: [{ name: 'y' }] } },
+                },
+              ],
+              wires: [
+                { source: { block: 'a', port: 'out' }, target: { block: 'c', port: 'a' } },
+                { source: { block: 'c', port: 'y' }, target: { block: 'y', port: 'in' } },
+              ],
+            },
+          },
+        },
+        dep_double_not: {
+          version: '1.2',
+          package: { name: 'DoubleInv' },
+          design: {
+            board: 'ColorLight-5A-75E-V8',
+            graph: {
+              blocks: [
+                { id: 'uuid-pin-in', type: 'basic.input', position: { x: 0, y: 0 }, data: { name: 'din' } },
+                { id: 'g1', type: 'dep_not', position: { x: 100, y: 0 }, data: {} },
+                { id: 'g2', type: 'dep_not', position: { x: 200, y: 0 }, data: {} },
+                { id: 'uuid-pin-out', type: 'basic.output', position: { x: 300, y: 0 }, data: { name: 'dout' } },
+              ],
+              wires: [
+                { source: { block: 'uuid-pin-in', port: 'out' }, target: { block: 'g1', port: 'a' } },
+                { source: { block: 'g1', port: 'y' }, target: { block: 'g2', port: 'a' } },
+                { source: { block: 'g2', port: 'y' }, target: { block: 'uuid-pin-out', port: 'in' } },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    const parsed = parseIceFile('double_not.ice', compositeIce);
+    const report = migrateIceToEcp5WithReport(parsed, {
+      targetRevision: 'v8.0',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    });
+
+    const preflight = verifyProjectPreflight(report.project);
+    expect(preflight.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+    expect(preflight.passed).toBe(true);
+    expect(preflight.generatedFiles['top.v']).toContain('module top');
+    expect(Object.keys(preflight.generatedFiles).some((k) => k.startsWith('ip/'))).toBe(true);
+  });
+});
+

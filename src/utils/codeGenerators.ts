@@ -9,6 +9,9 @@ export const CONNECTOR_BLOCK_IDS = new Set([
   'j19_inputs',
   'j20_outputs',
   'hub75_j1_output',
+  'ice_input_pin',
+  'ice_output_pin',
+  'ice_constant',
 ]);
 
 export function generateLpfContent(project: FpgaProject): string {
@@ -142,6 +145,46 @@ function resolveConnectorAssignments(
     return stmts;
   }
 
+  if (bid === 'ice_input_pin') {
+    const rawSignals = String(node.parameterValues?.SIGNALS || node.parameterValues?.SIGNAL || node.instanceName);
+    const sigList = rawSignals
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => sanitizeVerilogIdentifier(s, 'in'));
+    if (sigList.length > 1) {
+      stmts.push(`  assign ${netName} = {${sigList.slice().reverse().join(', ')}};`);
+    } else if (sigList.length === 1) {
+      stmts.push(`  assign ${netName} = ${sigList[0]};`);
+    }
+    return stmts;
+  }
+
+  if (bid === 'ice_output_pin') {
+    const rawSignals = String(node.parameterValues?.SIGNALS || node.parameterValues?.SIGNAL || node.instanceName);
+    const sigList = rawSignals
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => sanitizeVerilogIdentifier(s, 'out'));
+    for (const s of sigList) drivenTopOutputs.add(s);
+    if (sigList.length > 1) {
+      stmts.push(`  assign {${sigList.slice().reverse().join(', ')}} = ${netName};`);
+    } else if (sigList.length === 1) {
+      stmts.push(`  assign ${sigList[0]} = ${netName};`);
+    }
+    return stmts;
+  }
+
+  if (bid === 'ice_constant') {
+    const rawVal = String(node.parameterValues?.VALUE ?? '0').trim() || '0';
+    const expr = /^(\d+'[bdho][0-9a-fA-F_xXzZ]+|-?\d+)$/.test(rawVal)
+      ? rawVal
+      : `"${rawVal.replace(/"/g, '')}"`;
+    stmts.push(`  assign ${netName} = ${expr};`);
+    return stmts;
+  }
+
   return stmts;
 }
 
@@ -230,17 +273,43 @@ export function generateTopVerilog(
   });
 
   // 1-to-Many fanout-safe net map: one canonical wire per driven source port
+  // Also collect constant-to-parameter wires so module parameters receive constant values cleanly
   const sourceNetMap = new Map<string, { netName: string; width: number }>();
   const targetNetMap = new Map<string, string>();
+  const paramWireOverrides = new Map<string, string>(); // key `${nodeId}:${paramName}` -> value literal
   const wireDecls: string[] = [];
+
+  const resolvedModules = resolveNodeModules(project, customBlocks);
 
   project.wires.forEach((w) => {
     const srcNode = project.nodes.find((n) => n.id === w.sourceNodeId);
+    const tgtNode = project.nodes.find((n) => n.id === w.targetNodeId);
+    const tgtMod = tgtNode ? resolvedModules.get(tgtNode.id) : undefined;
+    const tgtDef = tgtNode ? getIpBlock(tgtNode.blockId, customBlocks) : undefined;
+    const tgtParsed = tgtMod ? parseVerilogModule(tgtMod.verilogCode) : null;
+    const tgtActivePorts = tgtNode?.portsOverride?.length
+      ? tgtNode.portsOverride
+      : tgtParsed?.ports.length
+      ? tgtParsed.ports
+      : tgtDef?.ports || [];
+
+    // Check if target port is actually a Verilog module parameter (e.g. Icestudio constant wired to param port)
+    const targetIsPort = tgtActivePorts.some((p) => p.id === w.targetPortId);
+    const targetIsParam = Boolean(tgtMod && tgtMod.declaredParams.has(w.targetPortId));
+    if (!targetIsPort && targetIsParam && srcNode?.blockId === 'ice_constant') {
+      paramWireOverrides.set(
+        `${w.targetNodeId}:${w.targetPortId}`,
+        String(srcNode.parameterValues?.VALUE ?? '0').trim() || '0'
+      );
+      return;
+    }
+
     const srcDef = srcNode ? getIpBlock(srcNode.blockId, customBlocks) : undefined;
     const srcParsed = srcNode && srcDef && !CONNECTOR_BLOCK_IDS.has(srcDef.id)
       ? parseVerilogModule(srcNode.customVerilog || srcDef.verilogModule)
       : null;
     const srcPort =
+      srcNode?.portsOverride?.find((p) => p.id === w.sourcePortId) ||
       srcParsed?.ports.find((p) => p.id === w.sourcePortId) ||
       srcDef?.ports.find((p) => p.id === w.sourcePortId);
 
@@ -271,8 +340,9 @@ export function generateTopVerilog(
     if (!CONNECTOR_BLOCK_IDS.has(node.blockId)) continue;
     const def = getIpBlock(node.blockId, customBlocks);
     if (!def) continue;
+    const effPorts = node.portsOverride?.length ? node.portsOverride : def.ports;
 
-    for (const port of def.ports) {
+    for (const port of effPorts) {
       if (port.direction === 'output') {
         const netEntry = sourceNetMap.get(`${node.id}:${port.id}`);
         if (netEntry) {
@@ -310,7 +380,6 @@ export function generateTopVerilog(
     }
   }
 
-  const resolvedModules = resolveNodeModules(project, customBlocks);
   const instantiations: string[] = [];
 
   for (const node of project.nodes) {
@@ -318,7 +387,7 @@ export function generateTopVerilog(
     if (!def) continue;
 
     if (CONNECTOR_BLOCK_IDS.has(def.id)) {
-      instantiations.push(`  // Physical I/O Mapping: ${def.title} (${node.instanceName})`);
+      instantiations.push(`  // Physical I/O Mapping: ${node.titleOverride || def.title} (${node.instanceName})`);
       continue;
     }
 
@@ -326,14 +395,24 @@ export function generateTopVerilog(
     if (!modUnit) continue;
 
     const parsed = parseVerilogModule(modUnit.verilogCode);
-    const activePorts = parsed.ports.length > 0 ? parsed.ports : def.ports;
+    const activePorts = node.portsOverride?.length
+      ? node.portsOverride
+      : parsed.ports.length > 0
+      ? parsed.ports
+      : def.ports;
 
-    const params = Object.entries(node.parameterValues || {})
+    const mergedParamObj: Record<string, string | number | boolean> = { ...(node.parameterValues || {}) };
+    for (const paramName of modUnit.declaredParams) {
+      const overrideVal = paramWireOverrides.get(`${node.id}:${paramName}`);
+      if (overrideVal !== undefined) mergedParamObj[paramName] = overrideVal;
+    }
+
+    const params = Object.entries(mergedParamObj)
       .filter(([k, v]) => modUnit.declaredParams.has(k) && v !== undefined)
       .filter(([k, v]) => !(k === 'INIT_FILE' && v === ''))
       .map(([k, v]) => {
         if (typeof v === 'boolean') return `    .${k}(${v ? '1' : '0'})`;
-        if (typeof v === 'number') return `    .${k}(${v})`;
+        if (typeof v === 'number' || /^-?\d+$/.test(String(v).trim())) return `    .${k}(${String(v).trim()})`;
         if (String(v).includes("'")) return `    .${k}(${v})`;
         return `    .${k}("${v}")`;
       });

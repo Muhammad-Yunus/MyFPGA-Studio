@@ -84,6 +84,9 @@ const THEME_BLOCK_COLORS: Record<
 };
 
 function getNodeEffectivePorts(node: CanvasNode, def: IpBlockDefinition | undefined): IpPort[] {
+  if (node.portsOverride && node.portsOverride.length > 0) {
+    return node.portsOverride;
+  }
   if (!def) return [];
   if (node.customVerilog && !CONNECTOR_BLOCK_IDS.has(def.id)) {
     const parsed = parseVerilogModule(node.customVerilog);
@@ -1293,7 +1296,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
             {project.nodes.map((node) => {
               const def = getIpBlock(node.blockId, customIpBlocks);
               if (!def) return null;
-              const palette = THEME_BLOCK_COLORS[def.colorTheme];
+              const palette = THEME_BLOCK_COLORS[node.colorThemeOverride || def.colorTheme];
               const effectivePorts = getNodeEffectivePorts(node, def);
               const inputs = effectivePorts.filter((p) => p.direction === 'input');
               const outputs = effectivePorts.filter((p) => p.direction !== 'input');
@@ -1384,7 +1387,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                     {/* Center Symbol */}
                     <div className="self-center flex items-center justify-center px-1 opacity-90 pointer-events-none shrink-0">
                       <HardwareSymbol
-                        symbolKey={def.symbolKey}
+                        symbolKey={node.symbolKeyOverride || def.symbolKey}
                         stroke={palette.text}
                         className="w-8 h-8"
                       />
@@ -1501,7 +1504,8 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                   {project.nodes.map((n) => {
                     const def = getIpBlock(n.blockId, customIpBlocks);
                     const h = getNodeHeight(n, def);
-                    const color = def ? THEME_BLOCK_COLORS[def.colorTheme].bg : '#64748B';
+                    const theme = n.colorThemeOverride || def?.colorTheme;
+                    const color = theme ? THEME_BLOCK_COLORS[theme].bg : '#64748B';
                     return (
                       <rect
                         key={n.id}
