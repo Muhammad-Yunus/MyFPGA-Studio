@@ -9,6 +9,8 @@ import { buildProjectSourceBundle, generateLpfContent, generateTopVerilog } from
 import { verifyProjectPreflight } from '../src/utils/rtlVerifier';
 import { parseToolchainLogs, parseVerilogModule, rewriteVerilogModuleName, sanitizeVerilogIdentifier } from '../src/utils/verilogParser';
 import { SAMPLE_ICE_FILES, migrateIceToEcp5WithReport, parseIceFile } from '../src/utils/iceParser';
+import { computeCompactTidyLayout } from '../src/utils/canvasLayout';
+import { getExpandedSubPorts, parsePortSliceId } from '../src/utils/portSlice';
 
 describe('Verilog-2001 Parser & Toolchain Log Parser', () => {
   it('parses ANSI module parameters, bus widths, and directions accurately', () => {
@@ -413,4 +415,351 @@ describe('Icestudio (.ice) Real 1:1 Parser & Dependency Verilog Compiler', () =>
     expect(Object.keys(preflight.generatedFiles).some((k) => k.startsWith('ip/'))).toBe(true);
   });
 });
+
+describe('Vivado Bus Expansion & Compact Cycle-Safe Tidy Layout', () => {
+  it('expands multi-bit interface and bus ports into named sub-wires and byte slices, and generates valid sliced Verilog', () => {
+    const rgbSubs = getExpandedSubPorts({
+      id: 'hub75_rgb',
+      name: 'hub75_rgb[5:0]',
+      direction: 'output',
+      width: 6,
+      type: 'hub75',
+    });
+    expect(rgbSubs.map((s) => s.id)).toEqual([
+      'hub75_rgb[0]',
+      'hub75_rgb[1]',
+      'hub75_rgb[2]',
+      'hub75_rgb[3]',
+      'hub75_rgb[4]',
+      'hub75_rgb[5]',
+    ]);
+    expect(rgbSubs[0].shortLabel).toBe('r0 [0]');
+
+    const dataSubs = getExpandedSubPorts({
+      id: 'dina',
+      name: 'dina[31:0]',
+      direction: 'input',
+      width: 32,
+      type: 'bus',
+    });
+    expect(dataSubs.map((s) => s.id)).toEqual([
+      'dina[7:0]',
+      'dina[15:8]',
+      'dina[23:16]',
+      'dina[31:24]',
+    ]);
+    expect(parsePortSliceId('dina[15:8]')).toEqual({
+      baseId: 'dina',
+      isSlice: true,
+      msb: 15,
+      lsb: 8,
+      width: 8,
+    });
+
+    // Test sub-wire wiring on blinky_uart_hub75:
+    // 1. Replace full ram_wdata->dina wire with two non-overlapping 8-bit byte-slice wires onto EBR.dina[7:0] and EBR.dina[15:8]
+    // 2. Wire single bit TOP_LOGIC.hub75_rgb[0] -> J20_OUT.led_in
+    const proj = structuredClone(INITIAL_PROJECTS[0]) as FpgaProject;
+    proj.wires = proj.wires.filter((w) => w.id !== 'w7' && w.id !== 'w11');
+    proj.wires.push(
+      {
+        id: 'w_sub_bit',
+        sourceNodeId: 'n-top',
+        sourcePortId: 'hub75_rgb[0]',
+        targetNodeId: 'n-j20',
+        targetPortId: 'led_in',
+      },
+      {
+        id: 'w_sub_lo',
+        sourceNodeId: 'n-top',
+        sourcePortId: 'ram_wdata[7:0]',
+        targetNodeId: 'n-ebr',
+        targetPortId: 'dina[7:0]',
+      },
+      {
+        id: 'w_sub_hi',
+        sourceNodeId: 'n-top',
+        sourcePortId: 'ram_wdata[15:8]',
+        targetNodeId: 'n-ebr',
+        targetPortId: 'dina[15:8]',
+      }
+    );
+
+    const preflight = verifyProjectPreflight(proj);
+    expect(preflight.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+    expect(preflight.passed).toBe(true);
+    const topV = preflight.generatedFiles['top.v'];
+    expect(topV).toContain('assign led_status = net_top_logic_hub75_rgb[0];');
+    expect(topV).toContain('assign net_in_ebr_dina[7:0] = net_top_logic_ram_wdata[7:0];');
+    expect(topV).toContain('assign net_in_ebr_dina[15:8] = net_top_logic_ram_wdata[15:8];');
+    expect(topV).toContain("assign net_in_ebr_dina[31:16] = 16'd0;");
+    expect(topV).toContain('.dina(net_in_ebr_dina)');
+  });
+
+  it('produces compact consecutive columns without wide cycle-induced gaps in Tidy Layout', () => {
+    for (const proj of INITIAL_PROJECTS) {
+      const arranged = computeCompactTidyLayout(proj.nodes, proj.wires, () => 180, 296);
+      const uniqueXs = Array.from(new Set(arranged.map((n) => n.x))).sort((a, b) => a - b);
+      // Consecutive 380px columns starting at x=40: no skipped/empty columns!
+      uniqueXs.forEach((xVal, idx) => {
+        expect(xVal).toBe(40 + idx * 380);
+      });
+    }
+    // Specifically verify blinky_uart_hub75 (which has TOP_LOGIC <-> EBR cycle) stays <= 4 columns
+    const blinkyArranged = computeCompactTidyLayout(
+      INITIAL_PROJECTS[0].nodes,
+      INITIAL_PROJECTS[0].wires,
+      () => 180,
+      296
+    );
+    const maxColX = Math.max(...blinkyArranged.map((n) => n.x));
+    expect(maxColX).toBeLessThanOrEqual(40 + 3 * 380);
+  });
+
+  it('resolves real Icestudio inputLabel -> outputLabel tunnels, deduplicates diamond DAG deps, and verifies J1-J16 pin uniqueness', async () => {
+    // 1. Real Icestudio convention: basic.inputLabel receives driver wire on target.block; basic.outputLabel emits wire on source.block
+    const diamondLeaf = {
+      version: '1.2',
+      package: { name: 'LeafXor' },
+      design: {
+        board: 'ColorLight-5A-75E-V8',
+        graph: {
+          blocks: [
+            { id: 'a', type: 'basic.input', position: { x: 0, y: 0 }, data: { name: 'a' } },
+            { id: 'b', type: 'basic.input', position: { x: 0, y: 60 }, data: { name: 'b' } },
+            { id: 'y', type: 'basic.output', position: { x: 200, y: 30 }, data: { name: 'y' } },
+            {
+              id: 'c',
+              type: 'basic.code',
+              position: { x: 100, y: 30 },
+              data: { code: 'assign y = a ^ b;', ports: { in: [{ name: 'a' }, { name: 'b' }], out: [{ name: 'y' }] } },
+            },
+          ],
+          wires: [
+            { source: { block: 'a', port: 'out' }, target: { block: 'c', port: 'a' } },
+            { source: { block: 'b', port: 'out' }, target: { block: 'c', port: 'b' } },
+            { source: { block: 'c', port: 'y' }, target: { block: 'y', port: 'in' } },
+          ],
+        },
+      },
+    };
+    const midDep = {
+      version: '1.2',
+      package: { name: 'MidPair' },
+      design: {
+        board: 'ColorLight-5A-75E-V8',
+        graph: {
+          blocks: [
+            { id: 'x', type: 'basic.input', position: { x: 0, y: 0 }, data: { name: 'x' } },
+            { id: 'l1', type: 'dep_leaf', position: { x: 100, y: 0 }, data: {} },
+            { id: 'l2', type: 'dep_leaf', position: { x: 100, y: 80 }, data: {} },
+            { id: 'l3', type: 'dep_leaf', position: { x: 220, y: 40 }, data: {} },
+            { id: 'z', type: 'basic.output', position: { x: 340, y: 40 }, data: { name: 'z' } },
+          ],
+          wires: [
+            { source: { block: 'x', port: 'out' }, target: { block: 'l1', port: 'a' } },
+            { source: { block: 'x', port: 'out' }, target: { block: 'l1', port: 'b' } },
+            { source: { block: 'x', port: 'out' }, target: { block: 'l2', port: 'a' } },
+            { source: { block: 'x', port: 'out' }, target: { block: 'l2', port: 'b' } },
+            { source: { block: 'l1', port: 'y' }, target: { block: 'l3', port: 'a' } },
+            { source: { block: 'l2', port: 'y' }, target: { block: 'l3', port: 'b' } },
+            { source: { block: 'l3', port: 'y' }, target: { block: 'z', port: 'in' } },
+          ],
+        },
+      },
+    };
+    const realTunnelIce = JSON.stringify({
+      version: '1.2',
+      package: { name: 'Real_Label_Tunnel_Ring' },
+      design: {
+        board: 'ColorLight-5A-75E-V8',
+        graph: {
+          blocks: [
+            { id: 'in-k', type: 'basic.input', position: { x: 40, y: 40 }, data: { name: 'KEY', pins: [{ value: 'M13' }] } },
+            { id: 'd1', type: 'dep_mid', position: { x: 200, y: 40 }, data: {} },
+            { id: 'lbl-in', type: 'basic.inputLabel', position: { x: 340, y: 40 }, data: { name: 'sig_bus' } },
+            { id: 'lbl-out', type: 'basic.outputLabel', position: { x: 420, y: 40 }, data: { name: 'sig_bus' } },
+            { id: 'd2', type: 'dep_mid', position: { x: 540, y: 40 }, data: {} },
+            { id: 'out-l', type: 'basic.output', position: { x: 700, y: 40 }, data: { name: 'LED', pins: [{ value: 'T6' }] } },
+          ],
+          wires: [
+            { source: { block: 'in-k', port: 'out' }, target: { block: 'd1', port: 'x' } },
+            { source: { block: 'd1', port: 'z' }, target: { block: 'lbl-in', port: 'in' } },
+            { source: { block: 'lbl-out', port: 'out' }, target: { block: 'd2', port: 'x' } },
+            { source: { block: 'd2', port: 'z' }, target: { block: 'out-l', port: 'in' } },
+          ],
+        },
+      },
+      dependencies: {
+        dep_leaf: diamondLeaf,
+        dep_mid: midDep,
+      },
+    });
+
+    const parsed = parseIceFile('real_tunnel.ice', realTunnelIce);
+    const report = migrateIceToEcp5WithReport(parsed, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    });
+    expect(report.resolvedTunnels).toContain('sig_bus');
+    // Must contain a direct net from first dep_mid to second dep_mid across the label tunnel
+    const hasResolvedWire = report.project.wires.some(
+      (w) => w.sourcePortId === 'z' && w.targetPortId === 'x'
+    );
+    expect(hasResolvedWire).toBe(true);
+
+    // Deduplicated Verilog bundle must not duplicate `module ice_dep_leaf`
+    const bundle = buildProjectSourceBundle(report.project);
+    const combinedIp = Object.entries(bundle)
+      .filter(([k]) => k.startsWith('ip/'))
+      .map(([, v]) => v)
+      .join('\n');
+    const leafDeclCount = (combinedIp.match(/\bmodule\s+\w*LeafXor\w*\b/g) || []).length;
+    expect(leafDeclCount).toBeLessThanOrEqual(1);
+
+    const preflight = verifyProjectPreflight(report.project);
+    expect(preflight.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+    expect(preflight.passed).toBe(true);
+
+    // 2. Verify all 96 RGB data pins across Colorlight J1..J16 are strictly unique (zero overlaps like old J2.b1=H5)
+    const { COLORLIGHT_BOARDS } = await import('../src/data/boards');
+    for (const board of Object.values(COLORLIGHT_BOARDS)) {
+      const rgbPins = board.hub75Headers.flatMap((h) => [
+        h.pins.r0,
+        h.pins.g0,
+        h.pins.b0,
+        h.pins.r1,
+        h.pins.g1,
+        h.pins.b1,
+      ]);
+      expect(rgbPins).toHaveLength(96);
+      expect(new Set(rgbPins).size).toBe(96);
+    }
+
+    // 3. Verify 180 KB+ .ice project with 36 dependencies generates compact deduplicated payload (under 256 KB, not 10+ MB)
+    const ringSample = SAMPLE_ICE_FILES['03. Ring of four DFFs.ice'];
+    const parsedRing = parseIceFile(ringSample.filename, JSON.stringify(ringSample.json));
+    const ringProj = migrateIceToEcp5WithReport(parsedRing, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    }).project;
+    const serializedSize = Buffer.byteLength(JSON.stringify(ringProj), 'utf8');
+    expect(serializedSize).toBeLessThan(256 * 1024);
+  });
+});
+
+describe('Icestudio Essential & Core IP Collections Catalog Integrity', () => {
+  it('validates unique IDs, zero Verilog-2001 parse errors, and exact 1:1 port parity across every catalog block', async () => {
+    const { getAllCatalogBlocks, getBlockCollection } = await import('../src/data/ipCatalog');
+    const blocks = getAllCatalogBlocks();
+
+    const ids = new Set<string>();
+    for (const block of blocks) {
+      expect(ids.has(block.id), `Duplicate block ID: ${block.id}`).toBe(false);
+      ids.add(block.id);
+
+      if (['ice_input_pin', 'ice_output_pin', 'ice_constant', 'basic_info'].includes(block.id)) {
+        continue;
+      }
+
+      const parsed = parseVerilogModule(block.verilogModule);
+      expect(parsed.errors, `Verilog errors in ${block.id}: ${parsed.errors.join(', ')}`).toEqual([]);
+      expect(parsed.moduleName).toBe(block.name);
+      expect(parsed.ports.length, `Port count mismatch in ${block.id}`).toBe(block.ports.length);
+
+      for (let i = 0; i < block.ports.length; i++) {
+        expect(parsed.ports[i].id, `Port[${i}].id mismatch in ${block.id}`).toBe(block.ports[i].id);
+        expect(parsed.ports[i].direction, `Port[${i}].direction mismatch in ${block.id}`).toBe(
+          block.ports[i].direction
+        );
+        expect(parsed.ports[i].width, `Port[${i}].width mismatch in ${block.id}`).toBe(
+          block.ports[i].width
+        );
+      }
+    }
+
+    // Ensure every requested collection is populated and contains its core blocks
+    const byCol = (col: string) => blocks.filter((b) => getBlockCollection(b) === col).map((b) => b.title);
+
+    expect(byCol('basic')).toEqual(
+      expect.arrayContaining(['Input', 'Output', 'Constant', 'Memory (ROM Table)', 'Code (Custom RTL)', 'Information Note'])
+    );
+    expect(byCol('collection-default')).toEqual(
+      expect.arrayContaining([
+        '0 (Bit Low)', '1 (Bit High)', 'Mux 2-1',
+        'AND', 'NAND', 'NOR', 'NOT', 'OR', 'XNOR', 'XOR',
+        'Debouncer', 'Flip-flop-D', 'Flip-flop-T', 'Prescaler22', 'PrescalerN',
+        'Pull-up-ecp5', 'Pull-up-ice40', 'Tri-state',
+      ])
+    );
+    expect(byCol('iceGates')).toEqual(
+      expect.arrayContaining([
+        'And2', 'And3', 'And4', 'And5', 'And6', 'And-Bus2', 'And-Bus3', 'And-Bus4',
+        'Or2', 'Or-bus2', 'Xor2', 'Nand2', 'Nor', 'Not', 'Not-x04',
+      ])
+    );
+    expect(byCol('iceMux')).toEqual(
+      expect.arrayContaining(['DeMux-1-2', 'DeMux-1-2-Bus', 'DeMux-1-2-verilog'])
+    );
+    expect(byCol('iceFF')).toEqual(
+      expect.arrayContaining([
+        'DFF', 'DFF-rst', 'Sys-DFF', 'Sys-DFF-ld', 'Sys-DFF-rst', 'Sys-DFF-ld-rst',
+        'RS-FF-reset', 'RS-FF-set', 'TFF', 'TFF-rst', 'Sys-TFF', 'Sys-TFF-rst',
+      ])
+    );
+    expect(byCol('iceCounter')).toEqual(
+      expect.arrayContaining(['Counter-M-rst (02-Bits)', 'Counter-M-rst (04-Bits)', 'Counter-M-rst (08-Bits)'])
+    );
+    expect(byCol('iceSerial')).toEqual(
+      expect.arrayContaining(['Serial-TX-sys', 'Serializer-TX-reg', 'Serial-rx-block'])
+    );
+    expect(byCol('Collection-Jedi')).toEqual(
+      expect.arrayContaining([
+        'displayBit', 'displayBit2', 'displayBit3', 'displayDEC', 'displayHEX',
+        'Bin2BCD-comb', 'Bin2BCD-seq', 'BCD-ASCII',
+        'i2c (Full Controller)', 'i2c-start', 'i2c-stop', 'i2c-data', 'i2c-io', 'i2c-nak', 'I2C_write', 'I2C_only_write',
+        'spi-master-mode0-2MHZ', 'SPI_Master_Multibytes', 'SPI-slave-unit',
+        'pwm (8-Bit)', 'pwm-92Hz', 'pwm-100Hz', 'ServoPWM-8bits', 'ServoTime-20ms',
+      ])
+    );
+  });
+
+  it('wires and verifies a multi-collection Icestudio project (PrescalerN -> Counter-M-rst -> displayDEC + basic_info + Pull-up-ecp5)', () => {
+    const base = structuredClone(INITIAL_PROJECTS[0]) as FpgaProject;
+    base.nodes = [
+      { id: 'n-brd', blockId: 'board_colorlight_5a75e', instanceName: 'board_clk', x: 40, y: 80, parameterValues: { OSC_FREQ_MHZ: 25 } },
+      { id: 'n-pre', blockId: 'ice_prescalern', instanceName: 'u_prescaler', x: 380, y: 80, parameterValues: { N: 22 } },
+      { id: 'n-cnt', blockId: 'icecounter_m_rst_04', instanceName: 'u_cnt4', x: 740, y: 80, parameterValues: { INI: 0 } },
+      { id: 'n-dec', blockId: 'jedi_display_dec', instanceName: 'u_7seg', x: 1100, y: 80, parameterValues: {} },
+      { id: 'n-pu', blockId: 'ice_pull_up_ecp5', instanceName: 'u_pullup', x: 380, y: 320, parameterValues: {} },
+      { id: 'n-const', blockId: 'ice_constant', instanceName: 'u_mod10', x: 380, y: 460, parameterValues: { VALUE: "4'd9" } },
+      { id: 'n-note', blockId: 'basic_info', instanceName: 'u_note', x: 40, y: 320, parameterValues: { INFO: 'BCD Counter Demo' } },
+    ];
+    base.wires = [
+      { id: 'w1', sourceNodeId: 'n-brd', sourcePortId: 'clk_25m', targetNodeId: 'n-pre', targetPortId: 'clk_in' },
+      { id: 'w2', sourceNodeId: 'n-pre', sourcePortId: 'clk_out', targetNodeId: 'n-cnt', targetPortId: 'clk' },
+      { id: 'w3', sourceNodeId: 'n-brd', sourcePortId: 'rst_n', targetNodeId: 'n-cnt', targetPortId: 'rst' },
+      { id: 'w4', sourceNodeId: 'n-cnt', sourcePortId: 'q', targetNodeId: 'n-dec', targetPortId: 'i' },
+      { id: 'w5', sourceNodeId: 'n-pu', sourcePortId: 'o', targetNodeId: 'n-cnt', targetPortId: 'cnt' },
+      { id: 'w6', sourceNodeId: 'n-const', sourcePortId: 'constant-out', targetNodeId: 'n-cnt', targetPortId: 'm' },
+    ];
+
+    const res = verifyProjectPreflight(base);
+    const errors = res.diagnostics.filter((d) => d.severity === 'error');
+    expect(errors, `Unexpected preflight errors: ${JSON.stringify(errors)}`).toEqual([]);
+    expect(res.passed).toBe(true);
+    expect(res.generatedFiles['top.v']).toContain('ice_prescalern');
+    expect(res.generatedFiles['top.v']).toContain('icecounter_m_rst_04');
+    expect(res.generatedFiles['top.v']).toContain('jedi_display_dec');
+    expect(res.generatedFiles['top.v']).toContain('// Note (u_note): BCD Counter Demo');
+  });
+});
+
+
+
+
 

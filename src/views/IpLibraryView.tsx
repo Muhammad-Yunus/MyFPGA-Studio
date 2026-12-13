@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Code2, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
-import { CATALOG_BLOCKS_ONLY } from '../data/ipCatalog';
-import { BlockCategory, BlockColorTheme, IpBlockDefinition } from '../types/fpga';
+import { CATALOG_BLOCKS_ONLY, IP_COLLECTION_META, getBlockCollection } from '../data/ipCatalog';
+import { BlockCategory, BlockColorTheme, IpBlockCollection, IpBlockDefinition } from '../types/fpga';
 import { HardwareSymbol } from '../components/HardwareSymbol';
 import { VerilogCodeEditor } from '../components/VerilogCodeEditor';
 import { CreateIpBlockModal } from '../components/CreateIpBlockModal';
@@ -58,6 +58,7 @@ export const IpLibraryView: React.FC<IpLibraryViewProps> = ({
   onSaveCustomIp,
   onDeleteCustomIp,
 }) => {
+  const [collectionFilter, setCollectionFilter] = useState<'all' | IpBlockCollection>('all');
   const [category, setCategory] = useState<'all' | 'custom' | BlockCategory>('all');
   const [search, setSearch] = useState('');
   const [inspectBlock, setInspectBlock] = useState<IpBlockDefinition | null>(null);
@@ -74,9 +75,20 @@ export const IpLibraryView: React.FC<IpLibraryViewProps> = ({
     });
   }, [customIpBlocks]);
 
+  const collectionCounts = useMemo(() => {
+    const counts = new Map<IpBlockCollection, number>();
+    for (const b of allBlocks) {
+      const col = getBlockCollection(b);
+      counts.set(col, (counts.get(col) || 0) + 1);
+    }
+    return counts;
+  }, [allBlocks]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return allBlocks.filter((b) => {
+      const colMatch =
+        collectionFilter === 'all' ? true : getBlockCollection(b) === collectionFilter;
       const catMatch =
         category === 'all'
           ? true
@@ -88,10 +100,11 @@ export const IpLibraryView: React.FC<IpLibraryViewProps> = ({
         b.name.toLowerCase().includes(q) ||
         b.title.toLowerCase().includes(q) ||
         b.subtitle.toLowerCase().includes(q) ||
+        (b.collection || '').toLowerCase().includes(q) ||
         b.ports.some((p) => p.name.toLowerCase().includes(q));
-      return catMatch && textMatch;
+      return colMatch && catMatch && textMatch;
     });
-  }, [allBlocks, category, search]);
+  }, [allBlocks, collectionFilter, category, search]);
 
   return (
     <div className="h-full flex flex-col bg-[#F8FAFC] overflow-y-auto">
@@ -132,7 +145,41 @@ export const IpLibraryView: React.FC<IpLibraryViewProps> = ({
           </div>
         </div>
 
+        {/* Collection Filter Bar */}
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mr-1">
+            Collection
+          </span>
+          <button
+            onClick={() => setCollectionFilter('all')}
+            className={`rounded px-2.5 py-1 text-[11.5px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+              collectionFilter === 'all'
+                ? 'bg-slate-900 text-white'
+                : 'bg-[#F1F5F9] text-slate-600 hover:bg-slate-200 hover:text-slate-900'
+            }`}
+          >
+            All Collections ({allBlocks.length})
+          </button>
+          {IP_COLLECTION_META.map((col) => (
+            <button
+              key={col.id}
+              onClick={() => setCollectionFilter(col.id)}
+              className={`rounded px-2.5 py-1 text-[11.5px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                collectionFilter === col.id
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-[#F1F5F9] text-slate-600 hover:bg-slate-200 hover:text-slate-900'
+              }`}
+            >
+              {col.label} ({collectionCounts.get(col.id) || 0})
+            </button>
+          ))}
+        </div>
+
+        {/* Functional Category Bar */}
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mr-1">
+            Category
+          </span>
           {CATEGORY_TABS.map((tab) => (
             <button
               key={tab.id}

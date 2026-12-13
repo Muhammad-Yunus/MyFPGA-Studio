@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/app-icon.jpg" alt="MY FPGA STUDIO Icon" width="96" height="96" />
+<img src="docs/app-icon.svg" alt="MY FPGA STUDIO Icon" width="88" height="88" />
 
 # MY FPGA STUDIO
 
@@ -63,10 +63,9 @@ Compact multi-project workspace backed by SQLite + Drizzle ORM with `.ice` schem
 ├── index.html                        # Browser entry point & MY FPGA STUDIO metadata/favicon
 ├── .env.example                      # Environment variables template (PORT, DATABASE_PATH)
 ├── public/
-│   ├── favicon.svg                   # Vector FPGA die favicon
-│   └── icon.jpg                      # App icon asset
+│   └── favicon.svg                   # Simplified vector FPGA die favicon
 ├── docs/
-│   ├── app-icon.jpg                  # MY FPGA STUDIO brand icon
+│   ├── app-icon.svg                  # MY FPGA STUDIO simplified vector icon
 │   └── screenshot-*.png              # UI verification screenshots
 ├── src/
 │   ├── App.tsx                       # Main IDE shell, state orchestration, SQLite sync & Bridge client

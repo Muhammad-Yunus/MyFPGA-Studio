@@ -10,9 +10,9 @@ import {
   FolderUp,
   LayoutGrid,
   PanelLeftClose,
-  PanelLeftOpen,
   Upload,
 } from 'lucide-react';
+import { AppLogoIcon } from './components/AppLogoIcon';
 import { INITIAL_PROJECTS } from './data/sampleProjects';
 import { getIpBlock, registerCustomIpBlocks } from './data/ipCatalog';
 import { COLORLIGHT_BOARDS } from './data/boards';
@@ -866,34 +866,36 @@ export default function App() {
         >
           <div
             className={`flex items-center mb-2 pb-2 border-b border-white/15 ${
-              sidebarCollapsed ? 'justify-center flex-col gap-1.5' : 'justify-between px-1 gap-1.5'
+              sidebarCollapsed ? 'justify-center' : 'justify-between px-1 gap-1.5'
             }`}
           >
-            <div className="flex items-center gap-2 min-w-0">
-              <img
-                src="/src/assets/images/my_fpga_studio_icon_1797076627141.jpg"
-                alt="MY FPGA STUDIO"
-                referrerPolicy="no-referrer"
-                className="w-6 h-6 rounded-md shrink-0 border border-white/25 object-cover shadow-xs"
-              />
-              {!sidebarCollapsed && (
-                <span className="text-[11px] font-bold uppercase tracking-wide text-white/95 whitespace-nowrap">
-                  MY FPGA STUDIO
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => setSidebarCollapsed((c) => !c)}
-              title={sidebarCollapsed ? 'Expand Sidebar (Icon + Text)' : 'Collapse Sidebar (Icon Only)'}
-              className="rounded p-1 text-white/85 hover:bg-white/15 hover:text-white transition-colors shrink-0"
-            >
-              {sidebarCollapsed ? (
-                <PanelLeftOpen className="w-4 h-4" />
-              ) : (
-                <PanelLeftClose className="w-4 h-4" />
-              )}
-            </button>
+            {sidebarCollapsed ? (
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(false)}
+                title="MY FPGA STUDIO — Click to expand sidebar"
+                className="flex items-center justify-center rounded-md p-0.5 hover:bg-white/15 transition-colors"
+              >
+                <AppLogoIcon className="w-7 h-7" />
+              </button>
+            ) : (
+              <>
+                <div className="flex items-center gap-2 min-w-0">
+                  <AppLogoIcon className="w-7 h-7 shrink-0" />
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-white/95 whitespace-nowrap">
+                    MY FPGA STUDIO
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSidebarCollapsed(true)}
+                  title="Collapse Sidebar (Icon Only)"
+                  className="rounded p-1 text-white/85 hover:bg-white/15 hover:text-white transition-colors shrink-0"
+                >
+                  <PanelLeftClose className="w-4 h-4" />
+                </button>
+              </>
+            )}
           </div>
 
           <nav className="space-y-1 flex-1">

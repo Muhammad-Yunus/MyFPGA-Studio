@@ -93,6 +93,8 @@ export const IcestudioImporterView: React.FC<IcestudioImporterViewProps> = ({
     });
 
     const boxMap = new Map(boxes.map((b) => [b.id, b]));
+    const globalBottomY = boxes.reduce((m, b) => Math.max(m, b.y + b.h), 0);
+    let feedbackLane = 0;
     const lines = previewProject.wires
       .map((w) => {
         const s = boxMap.get(w.sourceNodeId);
@@ -102,16 +104,25 @@ export const IcestudioImporterView: React.FC<IcestudioImporterViewProps> = ({
         const y1 = s.y + s.h / 2;
         const x2 = t.x;
         const y2 = t.y + t.h / 2;
-        const midX = Math.round((x1 + x2) / 2);
-        return { id: w.id, d: `M ${x1} ${y1} L ${midX} ${y1} L ${midX} ${y2} L ${x2} ${y2}` };
+        if (x2 > x1 + 18) {
+          const midX = Math.round((x1 + x2) / 2);
+          return { id: w.id, d: `M ${x1} ${y1} L ${midX} ${y1} L ${midX} ${y2} L ${x2} ${y2}` };
+        }
+        const laneY = globalBottomY + 26 + (feedbackLane++ % 4) * 14;
+        const exitX = x1 + 18;
+        const enterX = x2 - 18;
+        return {
+          id: w.id,
+          d: `M ${x1} ${y1} L ${exitX} ${y1} L ${exitX} ${laneY} L ${enterX} ${laneY} L ${enterX} ${y2} L ${x2} ${y2}`,
+        };
       })
       .filter((x): x is { id: string; d: string } => Boolean(x));
 
-    const pad = 32;
+    const pad = 36;
     const vbX = Math.floor(minX - pad);
     const vbY = Math.floor(minY - pad);
     const vbW = Math.max(400, Math.ceil(maxX - minX + pad * 2));
-    const vbH = Math.max(220, Math.ceil(maxY - minY + pad * 2));
+    const vbH = Math.max(220, Math.ceil(Math.max(maxY, globalBottomY + 48) - minY + pad * 2));
     return {
       viewBox: `${vbX} ${vbY} ${vbW} ${vbH}`,
       boxes,

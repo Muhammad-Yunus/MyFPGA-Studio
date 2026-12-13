@@ -68,7 +68,16 @@ async function runHostCommand(
 
 export function createApp(repo: Ecp5Repository): Express {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '50mb' }));
+  app.use((err: { type?: string; status?: number; message?: string }, _req: Request, res: Response, next: express.NextFunction) => {
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      res.status(413).json({
+        error: 'Request payload exceeded 50MB limit. Large Icestudio dependencies are deduplicated automatically; retry saving or reduce embedded assets.',
+      });
+      return;
+    }
+    next(err);
+  });
 
   repo.ensureSeeded();
 

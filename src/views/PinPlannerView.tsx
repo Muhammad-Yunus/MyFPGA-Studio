@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Copy, Download, Plus, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import { COLORLIGHT_BOARDS, getDefaultPinsForRevision } from '../data/boards';
+import { ColorlightBoardPinout } from '../components/ColorlightBoardPinout';
 import { BoardRevision, FpgaProject, IoStandard, PinAssignment, PullMode } from '../types/fpga';
 import { downloadTextFile, generateLpfContent } from '../utils/codeGenerators';
 
@@ -78,22 +79,6 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
   };
 
   const [selectedPortId, setSelectedPortId] = useState<string>('J1');
-
-  const topRowHeaders = useMemo(
-    () =>
-      ['J8', 'J7', 'J6', 'J5', 'J4', 'J3', 'J2', 'J1']
-        .map((id) => board.hub75Headers.find((h) => h.id === id))
-        .filter((h): h is NonNullable<typeof h> => Boolean(h)),
-    [board.hub75Headers]
-  );
-
-  const bottomRowHeaders = useMemo(
-    () =>
-      ['J9', 'J10', 'J11', 'J12', 'J13', 'J14', 'J15', 'J16']
-        .map((id) => board.hub75Headers.find((h) => h.id === id))
-        .filter((h): h is NonNullable<typeof h> => Boolean(h)),
-    [board.hub75Headers]
-  );
 
   const activeHubHeader =
     board.hub75Headers.find((h) => h.id === selectedPortId) || board.hub75Headers[0];
@@ -185,215 +170,36 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
         </label>
       </div>
 
-      {/* Split-Screen Pin Planner */}
+      {/* Full-Width Interactive Vector Colorlight 5A-75E Board Pinout */}
+      <div className="mb-5">
+        <ColorlightBoardPinout
+          board={board}
+          selectedPortId={activeHubHeader.id}
+          selectedPinSite={selectedPinSite}
+          assignedPinsSet={assignedPinsSet}
+          hub75BufferBypassed={project.hub75BufferBypassed}
+          onSelectPort={setSelectedPortId}
+          onSelectPinSite={setSelectedPinSite}
+          onAssignHubPin={handleAssignHubPin}
+        />
+      </div>
+
+      {/* Bottom Workspace: Selected Header Quick-Assign + LPF Pin Table & Live LPF */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
-        {/* Left Card: Physical Colorlight 5A-75E 16-Port PCB Pinout & Connectors */}
-        <div className="xl:col-span-6 rounded-lg border border-[#DCE0E4] bg-white p-4 flex flex-col">
-          <div className="flex items-center justify-between gap-2 mb-3">
-            <h3 className="text-[14.5px] font-semibold text-slate-900">
-              {board.label} — 16-Port Physical Board Pinout
-            </h3>
-            <span className="font-mono text-[11px] text-slate-500">
-              J1–J16 ({project.hub75BufferBypassed ? 'Bypassed' : '74HC245 Buffered'})
-            </span>
-          </div>
-
-          {/* Board Layout Visual: Top J8..J1, Center Die/JTAG/I/O, Bottom J9..J16 */}
-          <div className="rounded-lg border border-[#DCE0E4] bg-[#F8FAFC] p-3 space-y-3">
-            {/* Top Row HUB75 Ports: J8 -> J1 (matches physical board layout) */}
-            <div>
-              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 mb-1.5">
-                Top Edge HUB75 Ports (J8 – J1)
-              </div>
-              <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
-                {topRowHeaders.map((hdr) => {
-                  const isSel = activeHubHeader.id === hdr.id;
-                  const hasAssigned = Object.values(hdr.pins).some((p) =>
-                    assignedPinsSet.has(p.toUpperCase())
-                  );
-                  return (
-                    <button
-                      key={hdr.id}
-                      type="button"
-                      onClick={() => setSelectedPortId(hdr.id)}
-                      className={`rounded border px-1.5 py-1.5 text-center transition-all ${
-                        isSel
-                          ? 'border-[#007B80] bg-[#00979D] text-white shadow-sm ring-2 ring-[#00979D]/25'
-                          : 'border-[#CBD5E1] bg-white text-slate-800 hover:border-[#00979D] hover:bg-[#00979D]/5'
-                      }`}
-                    >
-                      <div className="font-mono text-[11px] font-bold leading-none flex items-center justify-center gap-1">
-                        <span>{hdr.id}</span>
-                        {hasAssigned && (
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              isSel ? 'bg-[#F3C65F]' : 'bg-[#E47128]'
-                            }`}
-                          />
-                        )}
-                      </div>
-                      <div
-                        className={`font-mono text-[9px] mt-1 truncate ${
-                          isSel ? 'text-white/85' : 'text-slate-500'
-                        }`}
-                      >
-                        {hdr.pins.r0}·{hdr.pins.g0}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Center PCB Core: KEY1/LED1/OSC, ECP5 + JTAG, J19/J20 */}
-            <div className="rounded-md border border-[#DCE0E4] bg-white p-3 grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">
-              {/* Onboard Pins */}
-              <div className="space-y-1.5">
-                <button
-                  type="button"
-                  onClick={() => setSelectedPinSite(board.oscPin)}
-                  className={`w-full flex items-center justify-between rounded border px-2 py-1 font-mono text-[10.5px] transition-colors ${
-                    selectedPinSite === board.oscPin
-                      ? 'border-[#E47128] bg-[#E47128]/10 text-slate-900'
-                      : 'border-[#E2E8F0] bg-[#F8FAFC] text-slate-700 hover:border-[#00979D]'
-                  }`}
-                >
-                  <span className="font-medium">OSC 25MHz</span>
-                  <span className="rounded bg-[#F3C65F] px-1.5 py-0.5 text-[10px] font-bold text-slate-900">
-                    {board.oscPin}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedPinSite(board.led1Pin)}
-                  className={`w-full flex items-center justify-between rounded border px-2 py-1 font-mono text-[10.5px] transition-colors ${
-                    selectedPinSite === board.led1Pin
-                      ? 'border-[#E47128] bg-[#E47128]/10 text-slate-900'
-                      : 'border-[#E2E8F0] bg-[#F8FAFC] text-slate-700 hover:border-[#00979D]'
-                  }`}
-                >
-                  <span className="font-medium">LED1</span>
-                  <span className="rounded bg-[#E47128] px-1.5 py-0.5 text-[10px] font-bold text-white">
-                    {board.led1Pin}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedPinSite(board.key1Pin)}
-                  className={`w-full flex items-center justify-between rounded border px-2 py-1 font-mono text-[10.5px] transition-colors ${
-                    selectedPinSite === board.key1Pin
-                      ? 'border-[#E47128] bg-[#E47128]/10 text-slate-900'
-                      : 'border-[#E2E8F0] bg-[#F8FAFC] text-slate-700 hover:border-[#00979D]'
-                  }`}
-                >
-                  <span className="font-medium">KEY1</span>
-                  <span className="rounded bg-[#00979D] px-1.5 py-0.5 text-[10px] font-bold text-white">
-                    {board.key1Pin}
-                  </span>
-                </button>
-              </div>
-
-              {/* Center FPGA Die + JTAG */}
-              <div className="flex flex-col items-center justify-center gap-1.5">
-                <div className="w-24 h-14 rounded-md bg-[#1E293B] border-2 border-slate-600 flex flex-col items-center justify-center font-mono text-[10px] text-slate-100 shadow-xs">
-                  <span className="font-bold text-[#F3C65F]">LATTICE</span>
-                  <span>ECP5-25F</span>
-                </div>
-                <div
-                  className="rounded border border-[#D5A235] bg-[#F3C65F]/25 px-2 py-0.5 font-mono text-[9.5px] font-medium text-slate-800 text-center"
-                  title="JTAG Header: TDO, TCK, TDI, TMS, GND, 3.3V"
-                >
-                  JTAG: TDO · TCK · TDI · TMS
-                </div>
-              </div>
-
-              {/* J19 & J20 Compact Headers */}
-              <div className="space-y-1.5">
-                <div className="text-[10px] font-mono font-semibold text-slate-600">
-                  J19 / J20 GPIO
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {[...board.j19Pins, ...board.j20Pins]
-                    .filter((jp) => jp.role !== 'gnd' && jp.role !== 'vcc')
-                    .slice(0, 6)
-                    .map((jp, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => setSelectedPinSite(jp.pin)}
-                        title={jp.note || jp.label}
-                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
-                          selectedPinSite === jp.pin
-                            ? 'bg-[#E47128] text-white'
-                            : 'bg-[#00979D] text-white hover:bg-[#007B80]'
-                        }`}
-                      >
-                        {jp.label}
-                      </button>
-                    ))}
-                </div>
-              </div>
-            </div>
-
-            {/* Bottom Row HUB75 Ports: J9 -> J16 */}
-            <div>
-              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 mb-1.5">
-                Bottom Edge HUB75 Ports (J9 – J16)
-              </div>
-              <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
-                {bottomRowHeaders.map((hdr) => {
-                  const isSel = activeHubHeader.id === hdr.id;
-                  const hasAssigned = Object.values(hdr.pins).some((p) =>
-                    assignedPinsSet.has(p.toUpperCase())
-                  );
-                  return (
-                    <button
-                      key={hdr.id}
-                      type="button"
-                      onClick={() => setSelectedPortId(hdr.id)}
-                      className={`rounded border px-1.5 py-1.5 text-center transition-all ${
-                        isSel
-                          ? 'border-[#007B80] bg-[#00979D] text-white shadow-sm ring-2 ring-[#00979D]/25'
-                          : 'border-[#CBD5E1] bg-white text-slate-800 hover:border-[#00979D] hover:bg-[#00979D]/5'
-                      }`}
-                    >
-                      <div className="font-mono text-[11px] font-bold leading-none flex items-center justify-center gap-1">
-                        <span>{hdr.id}</span>
-                        {hasAssigned && (
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              isSel ? 'bg-[#F3C65F]' : 'bg-[#E47128]'
-                            }`}
-                          />
-                        )}
-                      </div>
-                      <div
-                        className={`font-mono text-[9px] mt-1 truncate ${
-                          isSel ? 'text-white/85' : 'text-slate-500'
-                        }`}
-                      >
-                        {hdr.pins.r0}·{hdr.pins.g0}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          {/* Selected HUB75 Connector 16-Pin (2x8) Pinout Matrix */}
-          <div className="mt-3.5 rounded-md border border-[#DCE0E4] bg-[#F8FAFC] p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+        {/* Left Card: Selected HUB75 Connector Matrix & Hardware Notes */}
+        <div className="xl:col-span-5 rounded-lg border border-[#DCE0E4] bg-white p-4 flex flex-col justify-between">
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <div className="flex items-center gap-2">
                 <span className="rounded bg-[#00979D] px-2 py-0.5 font-mono text-xs font-bold text-white">
                   {activeHubHeader.id}
                 </span>
-                <span className="text-xs font-semibold text-slate-800">
+                <span className="text-[14px] font-semibold text-slate-900">
                   16-Pin HUB75 Connector Pinout
                 </span>
               </div>
               <span className="text-[11px] text-slate-500">
-                Click any pin to select or add to LPF
+                Click any pin on diagram or below to add to LPF
               </span>
             </div>
 
@@ -422,9 +228,9 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
                 const isSelected = selectedPinSite === cell.pin;
                 const badgeCls =
                   cell.kind === 'rgb'
-                    ? 'bg-[#E47128] text-white'
-                    : cell.kind === 'ctrl'
                     ? 'bg-[#00979D] text-white'
+                    : cell.kind === 'ctrl'
+                    ? 'bg-[#3b5998] text-white'
                     : 'bg-slate-600 text-white';
 
                 return (
@@ -435,8 +241,8 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
                     onClick={() => handleAssignHubPin(activeHubHeader.id, cell.label, cell.pin)}
                     className={`flex items-center justify-between rounded border px-2 py-1 font-mono text-[11px] transition-colors ${
                       isSelected
-                        ? 'border-[#00979D] bg-[#00979D]/10 ring-1 ring-[#00979D]'
-                        : 'border-[#DCE0E4] bg-white hover:border-[#00979D]/60'
+                        ? 'border-[#E47128] bg-[#E47128]/10 ring-1 ring-[#E47128]'
+                        : 'border-[#DCE0E4] bg-[#F8FAFC] hover:border-[#00979D]/60'
                     } disabled:opacity-65 disabled:cursor-default`}
                   >
                     <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold w-9 text-center ${badgeCls}`}>
@@ -445,7 +251,7 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
                     <span className="font-semibold text-slate-800">{cell.pin}</span>
                     <span
                       className={`text-[10px] font-medium w-12 text-right ${
-                        isAssigned ? 'text-[#00979D]' : 'text-slate-500'
+                        isAssigned ? 'text-[#E47128]' : 'text-slate-500'
                       }`}
                     >
                       {isAssigned ? 'LPF ✓' : cell.pin === 'GND' ? '—' : '+ Add'}
@@ -456,11 +262,13 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
             </div>
           </div>
 
-          <p className="mt-2.5 text-[11px] text-slate-500 leading-relaxed">{board.notes}</p>
+          <p className="mt-3 pt-2.5 border-t border-[#E2E8F0] text-[11px] text-slate-500 leading-relaxed">
+            {board.notes}
+          </p>
         </div>
 
         {/* Right Card: Pin Assignment Table & Live LPF Preview */}
-        <div className="xl:col-span-6 rounded-lg border border-[#DCE0E4] bg-white p-5 flex flex-col justify-between">
+        <div className="xl:col-span-7 rounded-lg border border-[#DCE0E4] bg-white p-5 flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-[15px] font-semibold text-slate-900">

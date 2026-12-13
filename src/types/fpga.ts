@@ -59,12 +59,24 @@ export interface ResourceFootprint {
   dsps: number;
 }
 
+export type IpBlockCollection =
+  | 'ecp5-core'
+  | 'basic'
+  | 'collection-default'
+  | 'iceGates'
+  | 'iceMux'
+  | 'iceFF'
+  | 'iceCounter'
+  | 'iceSerial'
+  | 'Collection-Jedi';
+
 export interface IpBlockDefinition {
   id: string;
   name: string;
   title: string;
   subtitle: string;
   category: BlockCategory;
+  collection?: IpBlockCollection;
   colorTheme: BlockColorTheme;
   symbolKey: string;
   description: string;

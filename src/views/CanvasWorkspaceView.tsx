@@ -29,9 +29,11 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { getAllCatalogBlocks, getIpBlock } from '../data/ipCatalog';
-import { BlockColorTheme, CanvasNode, CanvasWire, FpgaProject, IpBlockDefinition, IpPort } from '../types/fpga';
+import { IP_COLLECTION_META, getAllCatalogBlocks, getBlockCollection, getIpBlock } from '../data/ipCatalog';
+import { BlockColorTheme, CanvasNode, CanvasWire, FpgaProject, IpBlockCollection, IpBlockDefinition, IpPort } from '../types/fpga';
 import { CONNECTOR_BLOCK_IDS, generateTopVerilog, downloadTextFile } from '../utils/codeGenerators';
+import { computeCompactTidyLayout } from '../utils/canvasLayout';
+import { getExpandedSubPorts, parsePortSliceId, resolvePortWithSlice } from '../utils/portSlice';
 import { parseVerilogModule } from '../utils/verilogParser';
 import { HardwareSymbol } from '../components/HardwareSymbol';
 import { VerilogCodeEditor } from '../components/VerilogCodeEditor';
@@ -97,44 +99,142 @@ function getNodeEffectivePorts(node: CanvasNode, def: IpBlockDefinition | undefi
   return def.ports;
 }
 
-function getNodeHeight(node: CanvasNode, def: IpBlockDefinition | undefined): number {
-  if (!def) return 116;
+const PORT_STUB_LEN = 10;
+const SUB_PORT_ROW_HEIGHT = 20;
+
+interface RenderedPortRow {
+  port: IpPort;
+  isSubPort: boolean;
+  parentPortId?: string;
+  displayLabel: string;
+  isExpandable: boolean;
+  isExpanded: boolean;
+  rowHeight: number;
+  centerYOffset: number;
+}
+
+function isBusOrInterfacePort(port: IpPort | undefined): boolean {
+  if (!port) return false;
+  return (
+    port.width > 1 ||
+    port.type === 'bus' ||
+    port.type === 'wishbone' ||
+    port.type === 'axi' ||
+    port.type === 'hub75' ||
+    port.type === 'tmds' ||
+    port.type === 'rmii'
+  );
+}
+
+function buildRenderedPortRows(
+  node: CanvasNode,
+  def: IpBlockDefinition | undefined,
+  expandedKeys?: Set<string>
+): { inputs: RenderedPortRow[]; outputs: RenderedPortRow[]; inputsHeight: number; outputsHeight: number } {
   const ports = getNodeEffectivePorts(node, def);
-  const inputs = ports.filter((p) => p.direction === 'input').length;
-  const outputs = ports.filter((p) => p.direction !== 'input').length;
-  const rows = Math.max(inputs, outputs, 2);
+
+  const buildSide = (sidePorts: IpPort[], side: 'in' | 'out') => {
+    const rows: RenderedPortRow[] = [];
+    let yCursor = 0;
+
+    for (const port of sidePorts) {
+      const expandable = port.width > 1 && isBusOrInterfacePort(port);
+      const expandKey = `${node.id}:${side}:${port.id}`;
+      const isExpanded = Boolean(expandable && expandedKeys?.has(expandKey));
+
+      rows.push({
+        port,
+        isSubPort: false,
+        displayLabel: port.name,
+        isExpandable: expandable,
+        isExpanded,
+        rowHeight: PORT_ROW_HEIGHT,
+        centerYOffset: yCursor + PORT_ROW_HEIGHT / 2,
+      });
+      yCursor += PORT_ROW_HEIGHT;
+
+      if (isExpanded) {
+        const subPorts = getExpandedSubPorts(port);
+        for (const sub of subPorts) {
+          rows.push({
+            port: sub,
+            isSubPort: true,
+            parentPortId: port.id,
+            displayLabel: sub.shortLabel,
+            isExpandable: false,
+            isExpanded: false,
+            rowHeight: SUB_PORT_ROW_HEIGHT,
+            centerYOffset: yCursor + SUB_PORT_ROW_HEIGHT / 2,
+          });
+          yCursor += SUB_PORT_ROW_HEIGHT;
+        }
+      }
+    }
+
+    return { rows, height: yCursor };
+  };
+
+  const inRes = buildSide(
+    ports.filter((p) => p.direction === 'input'),
+    'in'
+  );
+  const outRes = buildSide(
+    ports.filter((p) => p.direction !== 'input'),
+    'out'
+  );
+
+  return {
+    inputs: inRes.rows,
+    outputs: outRes.rows,
+    inputsHeight: inRes.height,
+    outputsHeight: outRes.height,
+  };
+}
+
+function getNodeHeight(
+  node: CanvasNode,
+  def: IpBlockDefinition | undefined,
+  expandedKeys?: Set<string>
+): number {
+  if (!def) return 116;
+  const { inputsHeight, outputsHeight } = buildRenderedPortRows(node, def, expandedKeys);
+  const bodyPortsH = Math.max(inputsHeight, outputsHeight, PORT_ROW_HEIGHT * 2);
   // 2px outer border (1px top + 1px bottom) + header + body padding + port rows
-  return 2 + HEADER_HEIGHT + BODY_PADDING_Y * 2 + rows * PORT_ROW_HEIGHT;
+  return 2 + HEADER_HEIGHT + BODY_PADDING_Y * 2 + bodyPortsH;
 }
 
 function getPortPosition(
   node: CanvasNode,
   def: IpBlockDefinition | undefined,
-  portId: string
+  portId: string,
+  expandedKeys?: Set<string>
 ): { x: number; y: number; direction: 'input' | 'output' } {
-  if (!def) return { x: node.x, y: node.y + 56, direction: 'input' };
-  const ports = getNodeEffectivePorts(node, def);
-  const inputs = ports.filter((p) => p.direction === 'input');
-  const outputs = ports.filter((p) => p.direction !== 'input');
+  if (!def) return { x: node.x - PORT_STUB_LEN, y: node.y + 56, direction: 'input' };
+  const { inputs, outputs } = buildRenderedPortRows(node, def, expandedKeys);
 
   // Outer div has 1px border (box-border), header has exact HEADER_HEIGHT,
   // body starts at node.y + 1 + HEADER_HEIGHT, ports start at +BODY_PADDING_Y.
   const basePortY = node.y + 1 + HEADER_HEIGHT + BODY_PADDING_Y;
+  const slice = parsePortSliceId(portId);
 
-  const inIdx = inputs.findIndex((p) => p.id === portId);
-  if (inIdx !== -1) {
+  const inRow =
+    inputs.find((r) => r.port.id === portId) ||
+    (slice.isSlice ? inputs.find((r) => !r.isSubPort && r.port.id === slice.baseId) : undefined);
+  if (inRow) {
     return {
-      x: node.x,
-      y: basePortY + inIdx * PORT_ROW_HEIGHT + PORT_ROW_HEIGHT / 2,
+      x: node.x - PORT_STUB_LEN,
+      y: basePortY + inRow.centerYOffset,
       direction: 'input',
     };
   }
 
-  const outIdx = outputs.findIndex((p) => p.id === portId);
-  if (outIdx !== -1) {
+  const outRow =
+    outputs.find((r) => r.port.id === portId) ||
+    (slice.isSlice ? outputs.find((r) => !r.isSubPort && r.port.id === slice.baseId) : undefined);
+  if (outRow) {
     return {
-      x: node.x + NODE_WIDTH,
-      y: basePortY + outIdx * PORT_ROW_HEIGHT + PORT_ROW_HEIGHT / 2,
+      x: node.x + NODE_WIDTH + PORT_STUB_LEN,
+      y: basePortY + outRow.centerYOffset,
       direction: 'output',
     };
   }
@@ -208,9 +308,12 @@ function simplifyOrthogonalPoints(raw: Array<[number, number]>): Array<[number, 
   return out;
 }
 
-function ptsToPath(pts: Array<[number, number]>): string {
+function ptsToPathResult(pts: Array<[number, number]>): { d: string; pts: Array<[number, number]> } {
   const clean = simplifyOrthogonalPoints(pts);
-  return clean.map(([x, y], i) => `${i === 0 ? 'M' : 'L'} ${x} ${y}`).join(' ');
+  return {
+    d: clean.map(([x, y], i) => `${i === 0 ? 'M' : 'L'} ${x} ${y}`).join(' '),
+    pts: clean,
+  };
 }
 
 function runHananAStar(
@@ -421,16 +524,20 @@ function buildOrthogonalPath(
   y2: number,
   wireIdx = 0,
   allNodes: CanvasNode[] = [],
-  autoRoute = true
-): string {
+  autoRoute = true,
+  expandedKeys?: Set<string>,
+  customIpBlocks: IpBlockDefinition[] = [],
+  precomputedBaseRects?: NodeRect[],
+  fastDragMode = false
+): { d: string; pts: Array<[number, number]> } {
   const rx1 = Math.round(x1);
   const ry1 = Math.round(y1);
   const rx2 = Math.round(x2);
   const ry2 = Math.round(y2);
 
-  if (allNodes.length === 0) {
+  if (allNodes.length === 0 && !precomputedBaseRects) {
     const midX = Math.round((rx1 + rx2) / 2);
-    return ptsToPath([
+    return ptsToPathResult([
       [rx1, ry1],
       [midX, ry1],
       [midX, ry2],
@@ -438,14 +545,74 @@ function buildOrthogonalPath(
     ]);
   }
 
-  const buildPaddedRects = (pad: number): NodeRect[] =>
+  const baseRects: NodeRect[] =
+    precomputedBaseRects ||
     allNodes.map((n) => ({
       id: n.id,
-      x1: Math.round(n.x - pad),
-      y1: Math.round(n.y - pad),
-      x2: Math.round(n.x + NODE_WIDTH + pad),
-      y2: Math.round(n.y + getNodeHeight(n, getIpBlock(n.blockId)) + pad),
+      x1: Math.round(n.x),
+      y1: Math.round(n.y),
+      x2: Math.round(n.x + NODE_WIDTH),
+      y2: Math.round(n.y + getNodeHeight(n, getIpBlock(n.blockId, customIpBlocks), expandedKeys)),
     }));
+
+  const buildPaddedRects = (pad: number): NodeRect[] =>
+    baseRects.map((r) => ({
+      id: r.id,
+      x1: r.x1 - pad,
+      y1: r.y1 - pad,
+      x2: r.x2 + pad,
+      y2: r.y2 + pad,
+    }));
+
+  // Fast-path O(1) orthogonal Z/L check before allocating Hanan A* grid
+  if (rx2 > rx1 + NODE_CLEARANCE * 2 + 4) {
+    const pad = NODE_CLEARANCE;
+    const laneShift = autoRoute ? ((wireIdx % 5) - 2) * 8 : 0;
+    const midX = Math.round(
+      Math.max(rx1 + pad + 2, Math.min(rx2 - pad - 2, (rx1 + rx2) / 2 + laneShift))
+    );
+    const sx = rx1 + pad;
+    const tx = rx2 - pad;
+    const obs = buildPaddedRects(pad).filter(
+      (r) => !isPointInsideRect(sx, ry1, r) && !isPointInsideRect(tx, ry2, r)
+    );
+    if (
+      isSegmentClear(sx, ry1, midX, ry1, obs) &&
+      isSegmentClear(midX, ry1, midX, ry2, obs) &&
+      isSegmentClear(midX, ry2, tx, ry2, obs)
+    ) {
+      return ptsToPathResult([
+        [rx1, ry1],
+        [midX, ry1],
+        [midX, ry2],
+        [rx2, ry2],
+      ]);
+    }
+  }
+
+  // While actively dragging a node at 60fps, skip Hanan A* allocation and use O(1) 5-segment path
+  if (fastDragMode) {
+    const exitX = rx1 + 14 + (wireIdx % 4) * 4;
+    const enterX = rx2 - 14 - (wireIdx % 4) * 4;
+    if (rx2 <= rx1 + NODE_CLEARANCE * 2 + 4) {
+      const midY = Math.round((ry1 + ry2) / 2);
+      return ptsToPathResult([
+        [rx1, ry1],
+        [exitX, ry1],
+        [exitX, midY],
+        [enterX, midY],
+        [enterX, ry2],
+        [rx2, ry2],
+      ]);
+    }
+    const midX = Math.round((rx1 + rx2) / 2);
+    return ptsToPathResult([
+      [rx1, ry1],
+      [midX, ry1],
+      [midX, ry2],
+      [rx2, ry2],
+    ]);
+  }
 
   // Try strict clearance (12px) first, then tighter (3px) if user dragged blocks very close
   for (const pad of [NODE_CLEARANCE, 3, 1]) {
@@ -460,7 +627,7 @@ function buildOrthogonalPath(
 
     const routed = runHananAStar(sx, ry1, tx, ry2, activeObstacles, wireIdx, autoRoute);
     if (routed && routed.length > 0) {
-      return ptsToPath([[rx1, ry1], ...routed, [rx2, ry2]]);
+      return ptsToPathResult([[rx1, ry1], ...routed, [rx2, ry2]]);
     }
   }
 
@@ -469,7 +636,7 @@ function buildOrthogonalPath(
   const topY = Math.min(...rects.map((r) => r.y1), ry1, ry2) - 18 - (wireIdx % 5) * 6;
   const exitX = rx1 + 14;
   const enterX = rx2 - 14;
-  return ptsToPath([
+  return ptsToPathResult([
     [rx1, ry1],
     [exitX, ry1],
     [exitX, topY],
@@ -479,68 +646,34 @@ function buildOrthogonalPath(
   ]);
 }
 
-function computeTidyDagLayout(nodes: CanvasNode[], wires: CanvasWire[]): CanvasNode[] {
-  if (nodes.length === 0) return nodes;
+function findPathSplitPoint(
+  ptsA: Array<[number, number]>,
+  ptsB: Array<[number, number]>
+): [number, number] | null {
+  if (ptsA.length < 2 || ptsB.length < 2) return null;
+  const maxSeg = Math.min(ptsA.length, ptsB.length) - 1;
+  for (let i = 0; i < maxSeg; i++) {
+    const [ax0, ay0] = ptsA[i];
+    const [ax1, ay1] = ptsA[i + 1];
+    const [bx0, by0] = ptsB[i];
+    const [bx1, by1] = ptsB[i + 1];
+    if (ax0 !== bx0 || ay0 !== by0) break;
 
-  const rank = new Map<string, number>();
-  nodes.forEach((n) => rank.set(n.id, 0));
+    if (ax1 === bx1 && ay1 === by1) continue;
 
-  // Longest-path rank assignment along DAG edges
-  for (let pass = 0; pass < nodes.length; pass++) {
-    let changed = false;
-    for (const w of wires) {
-      const sr = rank.get(w.sourceNodeId);
-      const tr = rank.get(w.targetNodeId);
-      if (sr !== undefined && tr !== undefined && tr < sr + 1) {
-        rank.set(w.targetNodeId, Math.min(nodes.length - 1, sr + 1));
-        changed = true;
-      }
+    // Same horizontal ray from identical start vertex
+    if (ay0 === ay1 && by0 === by1 && (ax1 - ax0) * (bx1 - bx0) > 0) {
+      const splitX = Math.abs(ax1 - ax0) <= Math.abs(bx1 - bx0) ? ax1 : bx1;
+      return [splitX, ay0];
     }
-    if (!changed) break;
-  }
-
-  // Group nodes by topological column
-  const columns = new Map<number, CanvasNode[]>();
-  for (const n of nodes) {
-    const r = rank.get(n.id) ?? 0;
-    const list = columns.get(r) || [];
-    list.push(n);
-    columns.set(r, list);
-  }
-
-  const sortedRanks = Array.from(columns.keys()).sort((a, b) => a - b);
-  const placedY = new Map<string, number>();
-  const colStep = NODE_WIDTH + 104; // 400px exact step (20px grid aligned)
-  const rowGap = 48;
-
-  const resultMap = new Map<string, CanvasNode>();
-
-  for (const colIdx of sortedRanks) {
-    const colNodes = columns.get(colIdx) || [];
-    // Barycenter sort using upstream neighbor Y positions to minimize wire crossings
-    colNodes.sort((a, b) => {
-      const getBary = (node: CanvasNode) => {
-        const upWires = wires.filter((w) => w.targetNodeId === node.id && placedY.has(w.sourceNodeId));
-        if (upWires.length === 0) return node.y;
-        const sum = upWires.reduce((acc, w) => acc + (placedY.get(w.sourceNodeId) ?? node.y), 0);
-        return sum / upWires.length;
-      };
-      return getBary(a) - getBary(b);
-    });
-
-    let curY = 60;
-    for (const n of colNodes) {
-      const def = getIpBlock(n.blockId);
-      const h = getNodeHeight(n, def);
-      const snappedX = Math.round((40 + colIdx * colStep) / 20) * 20;
-      const snappedY = Math.round(curY / 20) * 20;
-      placedY.set(n.id, snappedY + h / 2);
-      resultMap.set(n.id, { ...n, x: snappedX, y: snappedY });
-      curY = snappedY + h + rowGap;
+    // Same vertical ray from identical start vertex
+    if (ax0 === ax1 && bx0 === bx1 && (ay1 - ay0) * (by1 - by0) > 0) {
+      const splitY = Math.abs(ay1 - ay0) <= Math.abs(by1 - by0) ? ay1 : by1;
+      return [ax0, splitY];
     }
+    return [ax0, ay0];
   }
-
-  return nodes.map((n) => resultMap.get(n.id) || n);
+  return null;
 }
 
 export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
@@ -557,7 +690,9 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [inspectedNodeId, setInspectedNodeId] = useState<string | null>(null);
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
+  const [expandedPortKeys, setExpandedPortKeys] = useState<Set<string>>(() => new Set());
   const [drawerMode, setDrawerMode] = useState<'collapsed' | 'compact' | 'expanded'>('compact');
+  const [catalogCollection, setCatalogCollection] = useState<'all' | 'custom' | IpBlockCollection>('all');
   const [catalogSearch, setCatalogSearch] = useState('');
   const [showTopRtlModal, setShowTopRtlModal] = useState(false);
   const [inspectorWidth, setInspectorWidth] = useState(340);
@@ -566,6 +701,28 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   const [safetyWarning, setSafetyWarning] = useState<string | null>(null);
   const [customIpModalOpen, setCustomIpModalOpen] = useState(false);
   const [customIpPrefill, setCustomIpPrefill] = useState<string | undefined>(undefined);
+
+  // Keep any bus port that already has sub-wire slice connections expanded automatically
+  const effectiveExpandedPortKeys = useMemo(() => {
+    const next = new Set(expandedPortKeys);
+    for (const w of project.wires) {
+      const s = parsePortSliceId(w.sourcePortId);
+      if (s.isSlice) next.add(`${w.sourceNodeId}:out:${s.baseId}`);
+      const t = parsePortSliceId(w.targetPortId);
+      if (t.isSlice) next.add(`${w.targetNodeId}:in:${t.baseId}`);
+    }
+    return next;
+  }, [expandedPortKeys, project.wires]);
+
+  const toggleExpandPort = useCallback((nodeId: string, side: 'in' | 'out', portId: string) => {
+    const key = `${nodeId}:${side}:${portId}`;
+    setExpandedPortKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
 
   // Undo / Redo history for nodes & wires
   const [history, setHistory] = useState<Array<{ nodes: CanvasNode[]; wires: CanvasWire[] }>>([]);
@@ -582,11 +739,15 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     startY: number;
   }>({ mode: null, startMouseX: 0, startMouseY: 0, startX: 0, startY: 0 });
 
+  const [dragNodePos, setDragNodePos] = useState<{ nodeId: string; x: number; y: number } | null>(null);
+  const dragNodePosRef = useRef<{ nodeId: string; x: number; y: number } | null>(null);
+
   // Active wire drawing
   const [pendingWire, setPendingWire] = useState<{
     nodeId: string;
     portId: string;
     direction: 'input' | 'output';
+    actualDirection?: 'input' | 'output' | 'inout';
     x: number;
     y: number;
   } | null>(null);
@@ -646,42 +807,45 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     onUpdateProject((p) => ({ ...p, nodes: next.nodes, wires: next.wires }), 'Redo schematic change.');
   };
 
-  const fitNodesToCanvas = useCallback((nodesToFit: CanvasNode[]) => {
-    const rect = canvasRef.current?.getBoundingClientRect();
-    const vw = rect?.width || 1120;
-    const vh = rect?.height || 560;
-    setViewportSize({ width: vw, height: vh });
+  const fitNodesToCanvas = useCallback(
+    (nodesToFit: CanvasNode[]) => {
+      const rect = canvasRef.current?.getBoundingClientRect();
+      const vw = rect?.width || 1120;
+      const vh = rect?.height || 560;
+      setViewportSize({ width: vw, height: vh });
 
-    if (nodesToFit.length === 0) {
-      setZoom(0.9);
-      setPan({ x: 24, y: 20 });
-      return;
-    }
+      if (nodesToFit.length === 0) {
+        setZoom(0.9);
+        setPan({ x: 24, y: 20 });
+        return;
+      }
 
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const n of nodesToFit) {
-      const h = getNodeHeight(n, getIpBlock(n.blockId, customIpBlocks));
-      minX = Math.min(minX, n.x);
-      minY = Math.min(minY, n.y);
-      maxX = Math.max(maxX, n.x + NODE_WIDTH);
-      maxY = Math.max(maxY, n.y + h);
-    }
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const n of nodesToFit) {
+        const h = getNodeHeight(n, getIpBlock(n.blockId, customIpBlocks), effectiveExpandedPortKeys);
+        minX = Math.min(minX, n.x);
+        minY = Math.min(minY, n.y);
+        maxX = Math.max(maxX, n.x + NODE_WIDTH);
+        maxY = Math.max(maxY, n.y + h);
+      }
 
-    const contentW = Math.max(200, maxX - minX);
-    const contentH = Math.max(160, maxY - minY);
-    const pad = 56;
-    const scaleX = (vw - pad * 2) / contentW;
-    const scaleY = (vh - pad * 2) / contentH;
-    const nextZoom = Math.max(0.35, Math.min(1.15, Number(Math.min(scaleX, scaleY).toFixed(3))));
-    const nextPanX = (vw - contentW * nextZoom) / 2 - minX * nextZoom;
-    const nextPanY = (vh - contentH * nextZoom) / 2 - minY * nextZoom;
+      const contentW = Math.max(200, maxX - minX);
+      const contentH = Math.max(160, maxY - minY);
+      const pad = 40;
+      const scaleX = (vw - pad * 2) / contentW;
+      const scaleY = (vh - pad * 2) / contentH;
+      const nextZoom = Math.max(0.35, Math.min(1.15, Number(Math.min(scaleX, scaleY).toFixed(3))));
+      const nextPanX = (vw - contentW * nextZoom) / 2 - minX * nextZoom;
+      const nextPanY = (vh - contentH * nextZoom) / 2 - minY * nextZoom;
 
-    setZoom(nextZoom);
-    setPan({ x: nextPanX, y: nextPanY });
-  }, []);
+      setZoom(nextZoom);
+      setPan({ x: nextPanX, y: nextPanY });
+    },
+    [customIpBlocks, effectiveExpandedPortKeys]
+  );
 
   // Track canvas container resize and auto-fit when project changes
   useEffect(() => {
@@ -713,11 +877,16 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
   const handleAutoLayoutAndFit = () => {
     pushHistorySnapshot();
-    const tidied = computeTidyDagLayout(project.nodes, project.wires);
+    const tidied = computeCompactTidyLayout(
+      project.nodes,
+      project.wires,
+      (n) => getNodeHeight(n, getIpBlock(n.blockId, customIpBlocks), effectiveExpandedPortKeys),
+      NODE_WIDTH
+    );
     setAutoRoute(true);
     onUpdateProject(
       (p) => ({ ...p, nodes: tidied }),
-      'Auto-arranged blocks & routed wiring cleanly to fit page.'
+      'Auto-arranged blocks compactly & routed wiring cleanly to fit page.'
     );
     window.requestAnimationFrame(() => fitNodesToCanvas(tidied));
   };
@@ -760,6 +929,92 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     return () => el.removeEventListener('wheel', onWheel);
   }, []);
 
+  const dragRafRef = useRef<number | null>(null);
+  const latestMouseRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const windowDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (dragRafRef.current !== null) window.cancelAnimationFrame(dragRafRef.current);
+      windowDragCleanupRef.current?.();
+    };
+  }, []);
+
+  const flushDragFrame = useCallback(() => {
+    dragRafRef.current = null;
+    const ds = dragStateRef.current;
+    const pt = latestMouseRef.current;
+    if (!ds.mode || !pt) return;
+
+    if (ds.mode === 'pan') {
+      setPan({
+        x: ds.startX + (pt.clientX - ds.startMouseX),
+        y: ds.startY + (pt.clientY - ds.startMouseY),
+      });
+    } else if (ds.mode === 'node' && ds.nodeId) {
+      const curZoom = zoomPanRef.current.zoom || 1;
+      const dx = (pt.clientX - ds.startMouseX) / curZoom;
+      const dy = (pt.clientY - ds.startMouseY) / curZoom;
+      const nextX = Math.max(0, Math.round(ds.startX + dx));
+      const nextY = Math.max(0, Math.round(ds.startY + dy));
+      const cur = dragNodePosRef.current;
+      if (!cur || cur.nodeId !== ds.nodeId || cur.x !== nextX || cur.y !== nextY) {
+        const nextPos = { nodeId: ds.nodeId, x: nextX, y: nextY };
+        dragNodePosRef.current = nextPos;
+        setDragNodePos(nextPos);
+      }
+    }
+  }, []);
+
+  const endActiveDrag = useCallback(() => {
+    if (dragRafRef.current !== null) {
+      window.cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    windowDragCleanupRef.current?.();
+    windowDragCleanupRef.current = null;
+
+    const ds = dragStateRef.current;
+    if (ds.mode === 'node' && ds.nodeId) {
+      const finalPos = dragNodePosRef.current;
+      dragNodePosRef.current = null;
+      setDragNodePos(null);
+      if (finalPos) {
+        const snappedX = Math.max(0, Math.round(finalPos.x / 20) * 20);
+        const snappedY = Math.max(0, Math.round(finalPos.y / 20) * 20);
+        if (snappedX !== ds.startX || snappedY !== ds.startY) {
+          pushHistorySnapshot();
+          onUpdateProject((p) => ({
+            ...p,
+            nodes: p.nodes.map((n) =>
+              n.id === ds.nodeId ? { ...n, x: snappedX, y: snappedY } : n
+            ),
+          }));
+        }
+      }
+    }
+    dragStateRef.current.mode = null;
+  }, [onUpdateProject, pushHistorySnapshot]);
+
+  const beginWindowDragTracking = useCallback(() => {
+    windowDragCleanupRef.current?.();
+    const onWinMove = (evt: MouseEvent) => {
+      latestMouseRef.current = { clientX: evt.clientX, clientY: evt.clientY };
+      if (dragRafRef.current === null) {
+        dragRafRef.current = window.requestAnimationFrame(flushDragFrame);
+      }
+    };
+    const onWinUp = () => {
+      endActiveDrag();
+    };
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
+    windowDragCleanupRef.current = () => {
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+    };
+  }, [endActiveDrag, flushDragFrame]);
+
   // Direct drag-to-pan on empty canvas (no toolbar switch required) or middle-mouse anywhere
   const handleCanvasMouseDown = (e: React.MouseEvent) => {
     const target = e.target as HTMLElement;
@@ -779,6 +1034,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
         startX: pan.x,
         startY: pan.y,
       };
+      beginWindowDragTracking();
     }
   };
 
@@ -793,11 +1049,12 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
         startX: pan.x,
         startY: pan.y,
       };
+      beginWindowDragTracking();
       return;
     }
     setSelectedNodeId(node.id);
     setSelectedWireId(null);
-    pushHistorySnapshot();
+    dragNodePosRef.current = { nodeId: node.id, x: node.x, y: node.y };
     dragStateRef.current = {
       mode: 'node',
       nodeId: node.id,
@@ -806,47 +1063,31 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       startX: node.x,
       startY: node.y,
     };
+    beginWindowDragTracking();
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
-    const world = clientToWorld(e.clientX, e.clientY);
-    setMouseWorld(world);
-
-    const ds = dragStateRef.current;
-    if (!ds.mode) return;
-
-    if (ds.mode === 'pan') {
-      setPan({
-        x: ds.startX + (e.clientX - ds.startMouseX),
-        y: ds.startY + (e.clientY - ds.startMouseY),
-      });
-    } else if (ds.mode === 'node' && ds.nodeId) {
-      const dx = (e.clientX - ds.startMouseX) / zoom;
-      const dy = (e.clientY - ds.startMouseY) / zoom;
-      const snappedX = Math.round((ds.startX + dx) / 20) * 20;
-      const snappedY = Math.round((ds.startY + dy) / 20) * 20;
-      onUpdateProject((p) => ({
-        ...p,
-        nodes: p.nodes.map((n) =>
-          n.id === ds.nodeId ? { ...n, x: Math.max(0, snappedX), y: Math.max(0, snappedY) } : n
-        ),
-      }));
+    if (pendingWire) {
+      setMouseWorld(clientToWorld(e.clientX, e.clientY));
     }
   };
 
   const handleMouseUp = () => {
-    dragStateRef.current.mode = null;
+    if (dragStateRef.current.mode) {
+      endActiveDrag();
+    }
   };
 
   const handlePortClick = (
     e: React.MouseEvent,
     node: CanvasNode,
     portId: string,
-    direction: 'input' | 'output'
+    direction: 'input' | 'output',
+    actualDirection: 'input' | 'output' | 'inout' = direction
   ) => {
     e.stopPropagation();
-    const def = getIpBlock(node.blockId);
-    const pos = getPortPosition(node, def, portId);
+    const def = getIpBlock(node.blockId, customIpBlocks);
+    const pos = getPortPosition(node, def, portId, effectiveExpandedPortKeys);
 
     if (!pendingWire) {
       // Colorlight 5A-75E Safety Enforcement on HUB75 output-only headers
@@ -857,7 +1098,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
         return;
       }
       setSafetyWarning(null);
-      setPendingWire({ nodeId: node.id, portId, direction, x: pos.x, y: pos.y });
+      setPendingWire({ nodeId: node.id, portId, direction, actualDirection, x: pos.x, y: pos.y });
       return;
     }
 
@@ -866,30 +1107,45 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       return;
     }
 
-    if (pendingWire.direction === direction) {
+    const pendingCanActAsInput =
+      pendingWire.direction === 'input' || pendingWire.actualDirection === 'inout';
+    const pendingCanActAsOutput =
+      pendingWire.direction === 'output' || pendingWire.actualDirection === 'inout';
+    const clickedCanActAsInput = direction === 'input' || actualDirection === 'inout';
+    const clickedCanActAsOutput = direction === 'output' || actualDirection === 'inout';
+
+    let src: { nodeId: string; portId: string } | null = null;
+    let tgt: { nodeId: string; portId: string } | null = null;
+
+    if (pendingWire.direction === 'output' && clickedCanActAsInput) {
+      src = { nodeId: pendingWire.nodeId, portId: pendingWire.portId };
+      tgt = { nodeId: node.id, portId };
+    } else if (pendingWire.direction === 'input' && clickedCanActAsOutput) {
+      src = { nodeId: node.id, portId };
+      tgt = { nodeId: pendingWire.nodeId, portId: pendingWire.portId };
+    } else if (pendingCanActAsOutput && clickedCanActAsInput) {
+      src = { nodeId: pendingWire.nodeId, portId: pendingWire.portId };
+      tgt = { nodeId: node.id, portId };
+    } else if (pendingCanActAsInput && clickedCanActAsOutput) {
+      src = { nodeId: node.id, portId };
+      tgt = { nodeId: pendingWire.nodeId, portId: pendingWire.portId };
+    }
+
+    if (!src || !tgt) {
       setSafetyWarning(`Port direction mismatch: Connect an output port to an input port.`);
       setPendingWire(null);
       return;
     }
 
-    const src =
-      pendingWire.direction === 'output'
-        ? { nodeId: pendingWire.nodeId, portId: pendingWire.portId }
-        : { nodeId: node.id, portId };
-    const tgt =
-      pendingWire.direction === 'input'
-        ? { nodeId: pendingWire.nodeId, portId: pendingWire.portId }
-        : { nodeId: node.id, portId };
-
-    // Port type & width check
+    // Port type & width check (supports bus slices & sub-wires)
     const srcNode = project.nodes.find((n) => n.id === src.nodeId);
     const tgtNode = project.nodes.find((n) => n.id === tgt.nodeId);
     const srcDef = srcNode ? getIpBlock(srcNode.blockId, customIpBlocks) : undefined;
     const tgtDef = tgtNode ? getIpBlock(tgtNode.blockId, customIpBlocks) : undefined;
     const srcPorts = srcNode ? getNodeEffectivePorts(srcNode, srcDef) : [];
     const tgtPorts = tgtNode ? getNodeEffectivePorts(tgtNode, tgtDef) : [];
-    const srcPort = srcPorts.find((p) => p.id === src.portId);
-    const tgtPort = tgtPorts.find((p) => p.id === tgt.portId);
+    const srcPort = resolvePortWithSlice(srcPorts, src.portId)?.effectivePort;
+    const tgtPort = resolvePortWithSlice(tgtPorts, tgt.portId)?.effectivePort;
 
     if (tgtDef?.outputOnlyBuffer && !project.hub75BufferBypassed && srcPort?.type === 'clock' && tgtPort?.type !== 'hub75') {
       setSafetyWarning(
@@ -899,7 +1155,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       return;
     }
 
-    if (srcPort && tgtPort && srcPort.width !== tgtPort.width && srcPort.width > 1 && tgtPort.width > 1) {
+    if (srcPort && tgtPort && srcPort.width !== tgtPort.width && (srcPort.width > 1 || tgtPort.width > 1)) {
       setSafetyWarning(
         `Bus width mismatch: ${srcPort.name} (${srcPort.width}-bit) cannot drive ${tgtPort.name} (${tgtPort.width}-bit).`
       );
@@ -1012,47 +1268,182 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       .map((id) => merged.find((b) => b.id === id))
       .filter((b): b is IpBlockDefinition => Boolean(b));
     const rest = merged.filter((b) => !priorityIds.includes(b.id));
-    const all = [...prioritized, ...rest];
+    const all = [...prioritized, ...rest].filter((b) => {
+      if (catalogCollection === 'all') return true;
+      if (catalogCollection === 'custom') return Boolean(b.isCustom);
+      return getBlockCollection(b) === catalogCollection;
+    });
     const q = catalogSearch.trim().toLowerCase();
     if (!q) return all;
     return all.filter(
       (b) =>
         b.title.toLowerCase().includes(q) ||
         b.name.toLowerCase().includes(q) ||
-        b.subtitle.toLowerCase().includes(q)
+        b.subtitle.toLowerCase().includes(q) ||
+        (b.collection || '').toLowerCase().includes(q)
     );
-  }, [catalogSearch, customIpBlocks]);
+  }, [catalogCollection, catalogSearch, customIpBlocks]);
 
   const topVerilog = useMemo(
-    () => generateTopVerilog(project, customIpBlocks),
-    [project, customIpBlocks]
+    () => (showTopRtlModal ? generateTopVerilog(project, customIpBlocks) : ''),
+    [showTopRtlModal, project, customIpBlocks]
   );
 
+  // Cache port layout, height, and port coordinates independently of node (x, y) drag moves
+  const nodeLayoutMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        def: IpBlockDefinition | undefined;
+        inputs: RenderedPortRow[];
+        outputs: RenderedPortRow[];
+        height: number;
+        portOffsetMap: Map<string, { side: 'input' | 'output'; centerYOffset: number }>;
+      }
+    >();
+    for (const n of project.nodes) {
+      const def = getIpBlock(n.blockId, customIpBlocks);
+      const { inputs, outputs, inputsHeight, outputsHeight } = buildRenderedPortRows(
+        n,
+        def,
+        effectiveExpandedPortKeys
+      );
+      const bodyPortsH = Math.max(inputsHeight, outputsHeight, PORT_ROW_HEIGHT * 2);
+      const height = def ? 2 + HEADER_HEIGHT + BODY_PADDING_Y * 2 + bodyPortsH : 116;
+      const portOffsetMap = new Map<string, { side: 'input' | 'output'; centerYOffset: number }>();
+      for (const r of inputs) {
+        portOffsetMap.set(r.port.id, { side: 'input', centerYOffset: r.centerYOffset });
+      }
+      for (const r of outputs) {
+        portOffsetMap.set(r.port.id, { side: 'output', centerYOffset: r.centerYOffset });
+      }
+      map.set(n.id, { def, inputs, outputs, height, portOffsetMap });
+    }
+    return map;
+  }, [project.nodes, customIpBlocks, effectiveExpandedPortKeys]);
+
+  const displayNodes = useMemo(() => {
+    if (!dragNodePos) return project.nodes;
+    return project.nodes.map((n) =>
+      n.id === dragNodePos.nodeId ? { ...n, x: dragNodePos.x, y: dragNodePos.y } : n
+    );
+  }, [project.nodes, dragNodePos]);
+
   const routedWires = useMemo(() => {
+    const nodeById = new Map<string, CanvasNode>();
+    const baseRects: NodeRect[] = [];
+    for (const n of displayNodes) {
+      nodeById.set(n.id, n);
+      const h = nodeLayoutMap.get(n.id)?.height ?? 116;
+      baseRects.push({
+        id: n.id,
+        x1: Math.round(n.x),
+        y1: Math.round(n.y),
+        x2: Math.round(n.x + NODE_WIDTH),
+        y2: Math.round(n.y + h),
+      });
+    }
+
+    const resolveCachedPortPos = (node: CanvasNode, portId: string) => {
+      const layout = nodeLayoutMap.get(node.id);
+      const basePortY = node.y + 1 + HEADER_HEIGHT + BODY_PADDING_Y;
+      if (layout) {
+        const direct = layout.portOffsetMap.get(portId);
+        if (direct) {
+          return {
+            x: direct.side === 'input' ? node.x - PORT_STUB_LEN : node.x + NODE_WIDTH + PORT_STUB_LEN,
+            y: basePortY + direct.centerYOffset,
+            direction: direct.side,
+          };
+        }
+        const slice = parsePortSliceId(portId);
+        if (slice.isSlice) {
+          const parentHit = layout.portOffsetMap.get(slice.baseId);
+          if (parentHit) {
+            return {
+              x: parentHit.side === 'input' ? node.x - PORT_STUB_LEN : node.x + NODE_WIDTH + PORT_STUB_LEN,
+              y: basePortY + parentHit.centerYOffset,
+              direction: parentHit.side,
+            };
+          }
+        }
+      }
+      return getPortPosition(node, layout?.def, portId, effectiveExpandedPortKeys);
+    };
+
     return project.wires
       .map((wire, wireIdx) => {
-        const srcNode = project.nodes.find((n) => n.id === wire.sourceNodeId);
-        const tgtNode = project.nodes.find((n) => n.id === wire.targetNodeId);
+        const srcNode = nodeById.get(wire.sourceNodeId);
+        const tgtNode = nodeById.get(wire.targetNodeId);
         if (!srcNode || !tgtNode) return null;
-        const srcDef = getIpBlock(srcNode.blockId, customIpBlocks);
-        const tgtDef = getIpBlock(tgtNode.blockId, customIpBlocks);
-        const p1 = getPortPosition(srcNode, srcDef, wire.sourcePortId);
-        const p2 = getPortPosition(tgtNode, tgtDef, wire.targetPortId);
-        const d = buildOrthogonalPath(
+        const srcDef = nodeLayoutMap.get(srcNode.id)?.def;
+        const tgtDef = nodeLayoutMap.get(tgtNode.id)?.def;
+        const p1 = resolveCachedPortPos(srcNode, wire.sourcePortId);
+        const p2 = resolveCachedPortPos(tgtNode, wire.targetPortId);
+        const { d, pts } = buildOrthogonalPath(
           p1.x,
           p1.y,
           p2.x,
           p2.y,
           wireIdx,
-          project.nodes,
-          autoRoute
+          displayNodes,
+          autoRoute,
+          effectiveExpandedPortKeys,
+          customIpBlocks,
+          baseRects,
+          dragNodePos !== null
         );
-        const srcPort = getNodeEffectivePorts(srcNode, srcDef).find((p) => p.id === wire.sourcePortId);
-        const isBus = (srcPort?.width || 1) > 1;
-        return { wire, p1, p2, d, isBus };
+        const srcPort = resolvePortWithSlice(
+          getNodeEffectivePorts(srcNode, srcDef),
+          wire.sourcePortId
+        )?.effectivePort;
+        const tgtPort = resolvePortWithSlice(
+          getNodeEffectivePorts(tgtNode, tgtDef),
+          wire.targetPortId
+        )?.effectivePort;
+        const isBus = isBusOrInterfacePort(srcPort) || isBusOrInterfacePort(tgtPort);
+        return { wire, p1, p2, d, pts, isBus };
       })
       .filter((item): item is NonNullable<typeof item> => Boolean(item));
-  }, [project.nodes, project.wires, autoRoute, customIpBlocks]);
+  }, [displayNodes, dragNodePos, nodeLayoutMap, project.wires, autoRoute, customIpBlocks, effectiveExpandedPortKeys]);
+
+  const branchJunctions = useMemo(() => {
+    const bySource = new Map<string, typeof routedWires>();
+    for (const rw of routedWires) {
+      const key = `${rw.wire.sourceNodeId}:${rw.wire.sourcePortId}`;
+      const arr = bySource.get(key) || [];
+      arr.push(rw);
+      bySource.set(key, arr);
+    }
+
+    const junctions = new Map<string, { x: number; y: number; color: string }>();
+    for (const group of bySource.values()) {
+      if (group.length < 2) continue;
+      const anyActive = group.some(
+        (rw) =>
+          selectedWireId === rw.wire.id ||
+          selectedNodeId === rw.wire.sourceNodeId ||
+          selectedNodeId === rw.wire.targetNodeId
+      );
+      const isBusGroup = group.some((rw) => rw.isBus);
+      const color = anyActive ? '#ff7f0e' : isBusGroup ? '#3b5998' : '#1e293b';
+
+      for (let i = 0; i < group.length; i++) {
+        for (let j = i + 1; j < group.length; j++) {
+          const split = findPathSplitPoint(group[i].pts, group[j].pts);
+          if (split) {
+            const jx = Math.round(split[0]);
+            const jy = Math.round(split[1]);
+            const key = `${jx}:${jy}`;
+            if (!junctions.has(key)) {
+              junctions.set(key, { x: jx, y: jy, color });
+            }
+          }
+        }
+      }
+    }
+    return Array.from(junctions.values());
+  }, [routedWires, selectedWireId, selectedNodeId]);
 
   return (
     <div className="h-full flex flex-col bg-white overflow-hidden">
@@ -1180,8 +1571,8 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <div className="hidden xl:flex items-center gap-1.5 text-[11.5px] font-medium text-slate-600">
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="hidden 2xl:flex items-center gap-1.5 text-[11.5px] font-medium text-slate-600">
             <ShieldCheck
               className={`w-4 h-4 ${
                 project.hub75BufferBypassed ? 'text-amber-600' : 'text-[#00979D]'
@@ -1226,10 +1617,9 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
           onMouseDown={handleCanvasMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
-          onMouseLeave={handleMouseUp}
           onDragOver={(e) => e.preventDefault()}
           onDrop={handleDropOnCanvas}
-          className={`flex-1 engineering-grid relative overflow-hidden select-none ${
+          className={`flex-1 bg-white relative overflow-hidden select-none ${
             tool === 'pan' ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
           }`}
         >
@@ -1241,10 +1631,15 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
               transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
             }}
           >
-            {/* SVG Orthogonal Wire Layer */}
+            {/* SVG Vivado-Style Orthogonal Wire Layer */}
             <svg className="absolute top-0 left-0 w-[3000px] h-[2000px] pointer-events-none overflow-visible">
-              {routedWires.map(({ wire, p1, p2, d, isBus }) => {
-                const isSel = selectedWireId === wire.id;
+              {routedWires.map(({ wire, d, isBus }) => {
+                const isActive =
+                  selectedWireId === wire.id ||
+                  selectedNodeId === wire.sourceNodeId ||
+                  selectedNodeId === wire.targetNodeId;
+                const wireColor = isActive ? '#ff7f0e' : isBus ? '#3b5998' : '#1e293b';
+                const wireWidth = isActive ? 3.5 : isBus ? 2.5 : 1.5;
                 return (
                   <g key={wire.id} className="pointer-events-auto cursor-pointer">
                     <path
@@ -1261,47 +1656,61 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                     <path
                       d={d}
                       fill="none"
-                      stroke={isSel ? '#00979D' : '#475569'}
-                      strokeWidth={isBus ? 3.2 : 2}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
+                      stroke={wireColor}
+                      strokeWidth={wireWidth}
+                      strokeLinecap="square"
+                      strokeLinejoin="miter"
                     />
-                    <circle cx={p1.x} cy={p1.y} r={2.5} fill={isSel ? '#00979D' : '#1E293B'} />
-                    <circle cx={p2.x} cy={p2.y} r={2.5} fill={isSel ? '#00979D' : '#1E293B'} />
                   </g>
                 );
               })}
 
+              {/* Solid Square Junction Dots at Fanout Split Points */}
+              {branchJunctions.map((j, idx) => (
+                <rect
+                  key={`junc-${idx}`}
+                  x={j.x - 3}
+                  y={j.y - 3}
+                  width={6}
+                  height={6}
+                  fill={j.color}
+                />
+              ))}
+
               {/* Pending active wire preview */}
               {pendingWire && (
                 <path
-                  d={buildOrthogonalPath(
-                    pendingWire.x,
-                    pendingWire.y,
-                    mouseWorld.x,
-                    mouseWorld.y,
-                    0,
-                    [],
-                    false
-                  )}
+                  d={
+                    buildOrthogonalPath(
+                      pendingWire.x,
+                      pendingWire.y,
+                      mouseWorld.x,
+                      mouseWorld.y,
+                      0,
+                      [],
+                      false
+                    ).d
+                  }
                   fill="none"
-                  stroke="#00979D"
-                  strokeWidth={2}
-                  strokeDasharray="5 4"
+                  stroke="#ff7f0e"
+                  strokeWidth={2.5}
+                  strokeLinecap="square"
+                  strokeLinejoin="miter"
+                  strokeDasharray="6 4"
                 />
               )}
             </svg>
 
             {/* Schematic IP Nodes */}
-            {project.nodes.map((node) => {
-              const def = getIpBlock(node.blockId, customIpBlocks);
+            {displayNodes.map((node) => {
+              const cachedLayout = nodeLayoutMap.get(node.id);
+              const def = cachedLayout?.def ?? getIpBlock(node.blockId, customIpBlocks);
               if (!def) return null;
               const palette = THEME_BLOCK_COLORS[node.colorThemeOverride || def.colorTheme];
-              const effectivePorts = getNodeEffectivePorts(node, def);
-              const inputs = effectivePorts.filter((p) => p.direction === 'input');
-              const outputs = effectivePorts.filter((p) => p.direction !== 'input');
+              const inputs = cachedLayout?.inputs ?? [];
+              const outputs = cachedLayout?.outputs ?? [];
               const isSelected = selectedNodeId === node.id;
-              const nodeH = getNodeHeight(node, def);
+              const nodeH = cachedLayout?.height ?? getNodeHeight(node, def, effectiveExpandedPortKeys);
 
               return (
                 <div
@@ -1352,74 +1761,208 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                       minHeight: nodeH - HEADER_HEIGHT - 2,
                     }}
                   >
-                    {/* Left Input Ports */}
+                    {/* Left Input Ports (Vivado Hollow Circle / Expandable Blue [+] Bus) */}
                     <div className="flex flex-col flex-1 min-w-0">
-                      {inputs.map((port) => {
+                      {inputs.map((row) => {
+                        const { port, isSubPort, isExpandable, isExpanded, displayLabel, rowHeight } = row;
                         const isPendingSource =
                           pendingWire?.nodeId === node.id && pendingWire?.portId === port.id;
+                        const isBusPin = isBusOrInterfacePort(port);
+                        const pinColor = isPendingSource
+                          ? '#ff7f0e'
+                          : isBusPin
+                          ? '#3b5998'
+                          : '#1e293b';
                         return (
                           <div
                             key={port.id}
-                            style={{ height: PORT_ROW_HEIGHT }}
-                            className="flex items-center relative pl-3 pr-1"
+                            style={{ height: rowHeight }}
+                            className={`flex items-center relative pr-1 ${isSubPort ? 'pl-4' : 'pl-3'}`}
                           >
                             <button
                               type="button"
                               onMouseDown={(e) => e.stopPropagation()}
                               onDoubleClick={(e) => e.stopPropagation()}
-                              onClick={(e) => handlePortClick(e, node, port.id, 'input')}
-                              title={`Input: ${port.name} (${port.width}-bit ${port.type})`}
-                              className={`absolute -left-[7px] top-1/2 -translate-y-1/2 w-3 h-3 rounded-[2px] border border-slate-800 transition-transform hover:scale-125 ${
-                                isPendingSource ? 'ring-2 ring-[#00979D]' : ''
-                              }`}
-                              style={{
-                                backgroundColor: isPendingSource ? '#00979D' : palette.portBg,
-                              }}
-                            />
-                            <span className="font-mono text-[10.5px] leading-none truncate">
-                              {port.name}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (isExpandable && !pendingWire) {
+                                    toggleExpandPort(node.id, 'in', port.id);
+                                  } else {
+                                    handlePortClick(e, node, port.id, 'input', port.direction);
+                                  }
+                                }}
+                                title={
+                                  isExpandable
+                                    ? `${isExpanded ? 'Collapse' : 'Expand'} ${port.name} (${port.width}-bit bus) · Click label to wire full bus`
+                                    : `Input: ${port.name} (${port.width}-bit ${port.type})`
+                                }
+                                className="absolute -left-[15px] top-1/2 -translate-y-1/2 w-[15px] h-[16px] flex items-center justify-end cursor-pointer group/pin"
+                              >
+                                {isExpandable ? (
+                                  <>
+                                    <span
+                                      className="w-[10px] h-[10px] rounded-[1px] border-[1.4px] bg-white flex items-center justify-center transition-transform group-hover/pin:scale-115"
+                                      style={{ borderColor: pinColor }}
+                                    >
+                                      <svg viewBox="0 0 8 8" className="w-[7px] h-[7px]" fill="none">
+                                        {isExpanded ? (
+                                          <path d="M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
+                                        ) : (
+                                          <path d="M4 1.5V6.5M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
+                                        )}
+                                      </svg>
+                                    </span>
+                                    <span
+                                      className="w-[4px] h-[2px] shrink-0"
+                                      style={{ backgroundColor: pinColor }}
+                                    />
+                                  </>
+                                ) : isBusPin ? (
+                                  <>
+                                    <span
+                                      className="w-[8px] h-[8px] rounded-[1px] border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
+                                      style={{ borderColor: pinColor }}
+                                    />
+                                    <span
+                                      className="w-[5px] h-[2px] shrink-0"
+                                      style={{ backgroundColor: pinColor }}
+                                    />
+                                  </>
+                                ) : (
+                                  <>
+                                    <span
+                                      className="w-[7px] h-[7px] rounded-full border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
+                                      style={{ borderColor: pinColor }}
+                                    />
+                                    <span
+                                      className="w-[6px] h-[1.5px] shrink-0"
+                                      style={{ backgroundColor: pinColor }}
+                                    />
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                onClick={(e) => handlePortClick(e, node, port.id, 'input', port.direction)}
+                                title={`Wire input ${port.name} (${port.width}-bit)`}
+                                className={`text-left font-mono leading-none truncate cursor-crosshair hover:underline ${
+                                  isSubPort ? 'text-[9.5px] opacity-85' : 'text-[10.5px]'
+                                }`}
+                              >
+                                {isSubPort && <span className="opacity-55 mr-0.5">└</span>}
+                                {displayLabel}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
 
-                    {/* Center Symbol */}
-                    <div className="self-center flex items-center justify-center px-1 opacity-90 pointer-events-none shrink-0">
-                      <HardwareSymbol
-                        symbolKey={node.symbolKeyOverride || def.symbolKey}
-                        stroke={palette.text}
-                        className="w-8 h-8"
-                      />
-                    </div>
+                      {/* Center Symbol */}
+                      <div className="self-center flex items-center justify-center px-1 opacity-90 pointer-events-none shrink-0">
+                        <HardwareSymbol
+                          symbolKey={node.symbolKeyOverride || def.symbolKey}
+                          stroke={palette.text}
+                          className="w-8 h-8"
+                        />
+                      </div>
 
-                    {/* Right Output Ports */}
-                    <div className="flex flex-col items-end flex-1 min-w-0">
-                      {outputs.map((port) => {
-                        const isPendingSource =
-                          pendingWire?.nodeId === node.id && pendingWire?.portId === port.id;
-                        return (
-                          <div
-                            key={port.id}
-                            style={{ height: PORT_ROW_HEIGHT }}
-                            className="flex items-center justify-end relative pr-3 pl-1 w-full"
-                          >
-                            <span className="font-mono text-[10.5px] leading-none truncate text-right">
-                              {port.name}
-                            </span>
-                            <button
-                              type="button"
-                              onMouseDown={(e) => e.stopPropagation()}
-                              onDoubleClick={(e) => e.stopPropagation()}
-                              onClick={(e) => handlePortClick(e, node, port.id, 'output')}
-                              title={`Output: ${port.name} (${port.width}-bit ${port.type})`}
-                              className={`absolute -right-[7px] top-1/2 -translate-y-1/2 w-3 h-3 rounded-[2px] border border-slate-800 transition-transform hover:scale-125 ${
-                                isPendingSource ? 'ring-2 ring-[#00979D]' : ''
+                      {/* Right Output Ports (Vivado Hollow Circle / Expandable Blue [+] Bus) */}
+                      <div className="flex flex-col items-end flex-1 min-w-0">
+                        {outputs.map((row) => {
+                          const { port, isSubPort, isExpandable, isExpanded, displayLabel, rowHeight } = row;
+                          const isPendingSource =
+                            pendingWire?.nodeId === node.id && pendingWire?.portId === port.id;
+                          const isBusPin = isBusOrInterfacePort(port);
+                          const pinColor = isPendingSource
+                            ? '#ff7f0e'
+                            : isBusPin
+                            ? '#3b5998'
+                            : '#1e293b';
+                          return (
+                            <div
+                              key={port.id}
+                              style={{ height: rowHeight }}
+                              className={`flex items-center justify-end relative pl-1 w-full ${
+                                isSubPort ? 'pr-4' : 'pr-3'
                               }`}
-                              style={{
-                                backgroundColor: isPendingSource ? '#00979D' : palette.portBg,
-                              }}
-                            />
+                            >
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                onClick={(e) => handlePortClick(e, node, port.id, 'output', port.direction)}
+                                title={`Wire ${port.direction} ${port.name} (${port.width}-bit)`}
+                                className={`text-right font-mono leading-none truncate cursor-crosshair hover:underline ${
+                                  isSubPort ? 'text-[9.5px] opacity-85' : 'text-[10.5px]'
+                                }`}
+                              >
+                                {displayLabel}
+                                {isSubPort && <span className="opacity-55 ml-0.5">┘</span>}
+                              </button>
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (isExpandable && !pendingWire) {
+                                    toggleExpandPort(node.id, 'out', port.id);
+                                  } else {
+                                    handlePortClick(e, node, port.id, 'output', port.direction);
+                                  }
+                                }}
+                              title={
+                                isExpandable
+                                  ? `${isExpanded ? 'Collapse' : 'Expand'} ${port.name} (${port.width}-bit bus) · Click label to wire full bus`
+                                  : `Output: ${port.name} (${port.width}-bit ${port.type})`
+                              }
+                              className="absolute -right-[15px] top-1/2 -translate-y-1/2 w-[15px] h-[16px] flex items-center justify-start cursor-pointer group/pin"
+                            >
+                              {isExpandable ? (
+                                <>
+                                  <span
+                                    className="w-[4px] h-[2px] shrink-0"
+                                    style={{ backgroundColor: pinColor }}
+                                  />
+                                  <span
+                                    className="w-[10px] h-[10px] rounded-[1px] border-[1.4px] bg-white flex items-center justify-center transition-transform group-hover/pin:scale-115"
+                                    style={{ borderColor: pinColor }}
+                                  >
+                                    <svg viewBox="0 0 8 8" className="w-[7px] h-[7px]" fill="none">
+                                      {isExpanded ? (
+                                        <path d="M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
+                                      ) : (
+                                        <path d="M4 1.5V6.5M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
+                                      )}
+                                    </svg>
+                                  </span>
+                                </>
+                              ) : isBusPin ? (
+                                <>
+                                  <span
+                                    className="w-[5px] h-[2px] shrink-0"
+                                    style={{ backgroundColor: pinColor }}
+                                  />
+                                  <span
+                                    className="w-[8px] h-[8px] rounded-[1px] border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
+                                    style={{ borderColor: pinColor }}
+                                  />
+                                </>
+                              ) : (
+                                <>
+                                  <span
+                                    className="w-[6px] h-[1.5px] shrink-0"
+                                    style={{ backgroundColor: pinColor }}
+                                  />
+                                  <span
+                                    className="w-[7px] h-[7px] rounded-full border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
+                                    style={{ borderColor: pinColor }}
+                                  />
+                                </>
+                              )}
+                            </button>
                           </div>
                         );
                       })}
@@ -1449,8 +1992,8 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
               let maxX = Math.max(1500, vpWorldX + vpWorldW);
               let maxY = Math.max(700, vpWorldY + vpWorldH);
 
-              for (const n of project.nodes) {
-                const h = getNodeHeight(n, getIpBlock(n.blockId, customIpBlocks));
+              for (const n of displayNodes) {
+                const h = nodeLayoutMap.get(n.id)?.height ?? 116;
                 minX = Math.min(minX, n.x - 40);
                 minY = Math.min(minY, n.y - 40);
                 maxX = Math.max(maxX, n.x + NODE_WIDTH + 40);
@@ -1501,9 +2044,10 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                   ))}
 
                   {/* Mini Nodes */}
-                  {project.nodes.map((n) => {
-                    const def = getIpBlock(n.blockId, customIpBlocks);
-                    const h = getNodeHeight(n, def);
+                  {displayNodes.map((n) => {
+                    const cached = nodeLayoutMap.get(n.id);
+                    const def = cached?.def ?? getIpBlock(n.blockId, customIpBlocks);
+                    const h = cached?.height ?? 116;
                     const theme = n.colorThemeOverride || def?.colorTheme;
                     const color = theme ? THEME_BLOCK_COLORS[theme].bg : '#64748B';
                     return (
@@ -1871,16 +2415,34 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
               </button>
             )}
             {drawerMode !== 'collapsed' && (
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={catalogSearch}
-                  onChange={(e) => setCatalogSearch(e.target.value)}
-                  placeholder="Filter IP blocks..."
-                  className="w-44 rounded border border-[#DCE0E4] bg-white pl-7 pr-2.5 py-1 text-[11.5px] text-slate-800 placeholder:text-slate-400 focus:border-[#00979D] focus:outline-none"
-                />
-              </div>
+              <>
+                <select
+                  aria-label="Filter IP Collection"
+                  value={catalogCollection}
+                  onChange={(e) =>
+                    setCatalogCollection(e.target.value as 'all' | 'custom' | IpBlockCollection)
+                  }
+                  className="rounded border border-[#DCE0E4] bg-white px-2 py-1 text-[11.5px] font-medium text-slate-700 focus:border-[#00979D] focus:outline-none"
+                >
+                  <option value="all">All Collections</option>
+                  <option value="custom">My Custom IPs</option>
+                  {IP_COLLECTION_META.map((col) => (
+                    <option key={col.id} value={col.id}>
+                      {col.label}
+                    </option>
+                  ))}
+                </select>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={catalogSearch}
+                    onChange={(e) => setCatalogSearch(e.target.value)}
+                    placeholder="Filter IP blocks..."
+                    className="w-44 rounded border border-[#DCE0E4] bg-white pl-7 pr-2.5 py-1 text-[11.5px] text-slate-800 placeholder:text-slate-400 focus:border-[#00979D] focus:outline-none"
+                  />
+                </div>
+              </>
             )}
 
             <button

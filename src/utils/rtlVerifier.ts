@@ -3,6 +3,7 @@ import { getIpBlock } from '../data/ipCatalog';
 import { FpgaProject, IpBlockDefinition, RtlDiagnostic } from '../types/fpga';
 import { CONNECTOR_BLOCK_IDS, buildProjectSourceBundle } from './codeGenerators';
 import { solveEcp5Pll } from './pllSolver';
+import { resolvePortWithSlice } from './portSlice';
 import { parseVerilogModule } from './verilogParser';
 
 export interface PreflightVerificationResult {
@@ -86,8 +87,8 @@ export function verifyProjectPreflight(
     }
   }
 
-  // 2. Validate schematic wires: port existence, direction, width, multi-driver checks
-  const targetDrivers = new Map<string, string[]>();
+  // 2. Validate schematic wires: port existence, direction, width, bit-level multi-driver checks
+  const targetBitDrivers = new Map<string, string[]>();
   for (const w of project.wires) {
     const srcNode = project.nodes.find((n) => n.id === w.sourceNodeId);
     const tgtNode = project.nodes.find((n) => n.id === w.targetNodeId);
@@ -111,21 +112,26 @@ export function verifyProjectPreflight(
         ? parseVerilogModule(tgtNode.customVerilog || tgtDef.verilogModule)
         : null;
 
-    const srcPort =
-      srcNode.portsOverride?.find((p) => p.id === w.sourcePortId) ||
-      srcParsed?.ports.find((p) => p.id === w.sourcePortId) ||
-      srcDef?.ports.find((p) => p.id === w.sourcePortId);
-    const tgtPort =
-      tgtNode.portsOverride?.find((p) => p.id === w.targetPortId) ||
-      tgtParsed?.ports.find((p) => p.id === w.targetPortId) ||
-      tgtDef?.ports.find((p) => p.id === w.targetPortId);
+    const srcPorts = srcNode.portsOverride?.length
+      ? srcNode.portsOverride
+      : srcParsed?.ports.length
+      ? srcParsed.ports
+      : srcDef?.ports || [];
+    const tgtPorts = tgtNode.portsOverride?.length
+      ? tgtNode.portsOverride
+      : tgtParsed?.ports.length
+      ? tgtParsed.ports
+      : tgtDef?.ports || [];
+
+    const resolvedSrc = resolvePortWithSlice(srcPorts, w.sourcePortId);
+    const resolvedTgt = resolvePortWithSlice(tgtPorts, w.targetPortId);
 
     const tgtParam = tgtParsed?.parameters.find((p) => p.name === w.targetPortId);
-    if (!tgtPort && tgtParam && srcPort && srcNode.blockId === 'ice_constant') {
+    if (tgtParam && resolvedSrc && srcNode.blockId === 'ice_constant') {
       continue;
     }
 
-    if (!srcPort || !tgtPort) {
+    if (!resolvedSrc || !resolvedTgt) {
       diagnostics.push({
         severity: 'error',
         source: `${srcNode.instanceName} -> ${tgtNode.instanceName}`,
@@ -134,6 +140,9 @@ export function verifyProjectPreflight(
       continue;
     }
 
+    const srcPort = resolvedSrc.effectivePort;
+    const tgtPort = resolvedTgt.effectivePort;
+
     if (srcPort.direction === 'input') {
       diagnostics.push({
         severity: 'error',
@@ -141,18 +150,17 @@ export function verifyProjectPreflight(
         message: `Wire source '${srcPort.id}' is an input port and cannot drive '${tgtNode.instanceName}.${tgtPort.id}'.`,
       });
     }
-    if (tgtPort.direction !== 'input') {
+    if (tgtPort.direction !== 'input' && tgtPort.direction !== 'inout') {
       diagnostics.push({
         severity: 'error',
         source: `${tgtNode.instanceName}.${tgtPort.id}`,
-        message: `Wire target '${tgtPort.id}' is not an input port.`,
+        message: `Wire target '${tgtPort.id}' is not an input or inout port.`,
       });
     }
     if (
       srcNode.blockId !== 'ice_constant' &&
       srcPort.width !== tgtPort.width &&
-      srcPort.width > 1 &&
-      tgtPort.width > 1
+      (srcPort.width > 1 || tgtPort.width > 1)
     ) {
       diagnostics.push({
         severity: 'error',
@@ -161,17 +169,25 @@ export function verifyProjectPreflight(
       });
     }
 
-    const tgtKey = `${tgtNode.id}:${tgtPort.id}`;
-    const drivers = targetDrivers.get(tgtKey) || [];
-    drivers.push(`${srcNode.instanceName}.${srcPort.id}`);
-    targetDrivers.set(tgtKey, drivers);
+    const lo = resolvedTgt.slice.lsb;
+    const hi = resolvedTgt.slice.msb;
+    for (let b = lo; b <= hi; b++) {
+      const bitKey = `${tgtNode.id}:${resolvedTgt.basePort.id}[${b}]`;
+      const drivers = targetBitDrivers.get(bitKey) || [];
+      drivers.push(`${srcNode.instanceName}.${w.sourcePortId}`);
+      targetBitDrivers.set(bitKey, drivers);
+    }
   }
 
-  for (const [tgtKey, drivers] of targetDrivers.entries()) {
+  const reportedContention = new Set<string>();
+  for (const [bitKey, drivers] of targetBitDrivers.entries()) {
     if (drivers.length > 1) {
+      const sig = `${bitKey}:${drivers.join(',')}`;
+      if (reportedContention.has(sig)) continue;
+      reportedContention.add(sig);
       diagnostics.push({
         severity: 'error',
-        source: tgtKey,
+        source: bitKey,
         message: `Multi-driver contention on input port: driven by ${drivers.join(', ')}.`,
       });
     }

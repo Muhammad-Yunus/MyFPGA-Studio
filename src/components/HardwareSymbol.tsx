@@ -259,6 +259,98 @@ export const HardwareSymbol: React.FC<HardwareSymbolProps> = ({
         </svg>
       );
 
+    case 'gate_and':
+      return (
+        <svg viewBox="0 0 48 48" fill="none" className={className}>
+          <path d="M14 12h10a12 12 0 010 24H14V12z" stroke={s} strokeWidth="2.1" strokeLinejoin="round" />
+          <path d="M6 18h8M6 30h8M36 24h6" stroke={s} strokeWidth="2" strokeLinecap="round" />
+        </svg>
+      );
+
+    case 'gate_or':
+      return (
+        <svg viewBox="0 0 48 48" fill="none" className={className}>
+          <path d="M12 12c4 7 4 17 0 24h11c7 0 12-5 15-12-3-7-8-12-15-12H12z" stroke={s} strokeWidth="2.1" strokeLinejoin="round" />
+          <path d="M6 18h8M6 30h8M38 24h4" stroke={s} strokeWidth="2" strokeLinecap="round" />
+        </svg>
+      );
+
+    case 'gate_xor':
+      return (
+        <svg viewBox="0 0 48 48" fill="none" className={className}>
+          <path d="M10 12c4 7 4 17 0 24" stroke={s} strokeWidth="2" strokeLinecap="round" />
+          <path d="M15 12c4 7 4 17 0 24h9c7 0 11-5 14-12-3-7-7-12-14-12h-9z" stroke={s} strokeWidth="2.1" strokeLinejoin="round" />
+          <path d="M5 18h6M5 30h6M38 24h5" stroke={s} strokeWidth="2" strokeLinecap="round" />
+        </svg>
+      );
+
+    case 'gate_not':
+      return (
+        <svg viewBox="0 0 48 48" fill="none" className={className}>
+          <path d="M12 12l20 12-20 12V12z" stroke={s} strokeWidth="2.1" strokeLinejoin="round" />
+          <circle cx="35.5" cy="24" r="3" stroke={s} strokeWidth="2" />
+          <path d="M5 24h7M38.5 24h4.5" stroke={s} strokeWidth="2" strokeLinecap="round" />
+        </svg>
+      );
+
+    case 'mux_2_1':
+      return (
+        <svg viewBox="0 0 48 48" fill="none" className={className}>
+          <path d="M15 8l18 6v20l-18 6V8z" stroke={s} strokeWidth="2" strokeLinejoin="round" />
+          <path d="M7 17h8M7 31h8M33 24h8M24 37v5" stroke={s} strokeWidth="2" strokeLinecap="round" />
+        </svg>
+      );
+
+    case 'ff_block':
+      return (
+        <svg viewBox="0 0 48 48" fill="none" className={className}>
+          <rect x="12" y="10" width="24" height="28" rx="2" stroke={s} strokeWidth="2" />
+          <path d="M6 17h6M6 31h6M36 17h6M12 27l5 4-5 4" stroke={s} strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+
+    case 'counter_block':
+      return (
+        <svg viewBox="0 0 48 48" fill="none" className={className}>
+          <rect x="10" y="10" width="28" height="28" rx="2.5" stroke={s} strokeWidth="2" />
+          <path d="M16 28V20h5v8h5v-8h6" stroke={s} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+          <circle cx="36" cy="14" r="2" fill={s} />
+        </svg>
+      );
+
+    case 'seven_seg':
+      return (
+        <svg viewBox="0 0 48 48" fill="none" className={className}>
+          <rect x="11" y="7" width="26" height="34" rx="2.5" stroke={s} strokeWidth="1.8" />
+          <path d="M18 13h12M17 15v8M31 15v8M18 24h12M17 25v8M31 25v8M18 35h12" stroke={s} strokeWidth="2.4" strokeLinecap="round" />
+        </svg>
+      );
+
+    case 'info_note':
+      return (
+        <svg viewBox="0 0 48 48" fill="none" className={className}>
+          <rect x="9" y="9" width="30" height="30" rx="3" stroke={s} strokeWidth="2" />
+          <circle cx="24" cy="17" r="2" fill={s} />
+          <path d="M24 22v10" stroke={s} strokeWidth="2.4" strokeLinecap="round" />
+        </svg>
+      );
+
+    case 'code_block':
+      return (
+        <svg viewBox="0 0 48 48" fill="none" className={className}>
+          <rect x="7" y="10" width="34" height="28" rx="3" stroke={s} strokeWidth="2" />
+          <path d="M19 19l-5 5 5 5M29 19l5 5-5 5M26 17l-4 14" stroke={s} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+
+    case 'bit_const':
+      return (
+        <svg viewBox="0 0 48 48" fill="none" className={className}>
+          <rect x="11" y="11" width="26" height="26" rx="4" stroke={s} strokeWidth="2" />
+          <path d="M24 17v14M20 20l4-3" stroke={s} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+
     default:
       return (
         <svg viewBox="0 0 48 48" fill="none" className={className}>

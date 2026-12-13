@@ -411,10 +411,12 @@ function wrapIceCodeAsVerilogModule(
 
 interface CompiledIceModule {
   moduleName: string;
+  ownVerilog: string;
   verilogCode: string;
   ports: IpPort[];
   parameters: IpParameter[];
   portAliasMap: Record<string, string>; // maps Icestudio port id / name / block UUID -> Verilog port/param id
+  helperModuleMap: Array<{ moduleName: string; verilog: string }>; // deduplicated nested sub-modules
   helperModules: string[]; // nested sub-modules needed by this module
   isTimerOrClock: boolean;
 }
@@ -438,8 +440,14 @@ function compileDependencyToVerilog(
   depJson: IceProjectJson,
   rootDeps: Record<string, IceProjectJson>,
   usedModuleNames: Set<string>,
-  depth = 0
+  depth = 0,
+  compiledCache = new Map<string, CompiledIceModule>()
 ): CompiledIceModule {
+  const cached = compiledCache.get(depKey);
+  if (cached) {
+    return cached;
+  }
+
   const rawTitle = depJson.package?.name || depKey;
   let baseName = sanitizeVerilogIdentifier(rawTitle.toLowerCase(), 'ice_dep');
   while (usedModuleNames.has(baseName)) {
@@ -449,6 +457,7 @@ function compileDependencyToVerilog(
 
   const blocks = depJson.design?.graph?.blocks || [];
   const wires = depJson.design?.graph?.wires || [];
+  const resolvedDepWires = resolveIceLabelTunnels(blocks, wires);
   const portAliasMap: Record<string, string> = {};
   const ports: IpPort[] = [];
   const parameters: IpParameter[] = [];
@@ -560,12 +569,12 @@ function compileDependencyToVerilog(
         })),
       ];
 
-      // Remap wire aliases from dep I/O block IDs -> actual code block ports
-      for (const w of wires) {
-        if (portAliasMap[w.source.block]) {
+      // Remap wire aliases ONLY from dep I/O blocks directly connected to codeBlk
+      for (const w of resolvedDepWires) {
+        if (w.target.block === codeBlk.id && portAliasMap[w.source.block]) {
           portAliasMap[w.source.block] = sanitizeVerilogIdentifier(w.target.port, portAliasMap[w.source.block]);
         }
-        if (portAliasMap[w.target.block]) {
+        if (w.source.block === codeBlk.id && portAliasMap[w.target.block]) {
           portAliasMap[w.target.block] = sanitizeVerilogIdentifier(w.source.port, portAliasMap[w.target.block]);
         }
       }
@@ -581,8 +590,9 @@ function compileDependencyToVerilog(
         rawParams
       );
 
-      return {
+      const compiledSimple: CompiledIceModule = {
         moduleName: baseName,
+        ownVerilog: verilogCode,
         verilogCode,
         ports: mergedPorts,
         parameters: rawParams.map((rp) => ({
@@ -592,15 +602,18 @@ function compileDependencyToVerilog(
           description: `Icestudio parameter ${rp.name}`,
         })),
         portAliasMap,
+        helperModuleMap: [],
         helperModules: [],
         isTimerOrClock,
       };
+      compiledCache.set(depKey, compiledSimple);
+      return compiledSimple;
     }
   }
 
   // Structural composite dependency: compile sub-blocks & instantiate them in wrapper module
   const mergedDeps = { ...rootDeps, ...(depJson.dependencies || {}) };
-  const helperModules: string[] = [];
+  const helperModulesByName = new Map<string, string>();
   const subBlockUnits = new Map<string, { unit: CompiledIceModule; instName: string }>();
 
   for (const b of blocks) {
@@ -623,26 +636,42 @@ function compileDependencyToVerilog(
       const parsedSub = parseVerilogModule(subVer);
       const alias: Record<string, string> = {};
       for (const sp of parsedSub.ports) alias[sp.id] = sp.id;
+      for (const spp of parsedSub.parameters) alias[spp.name] = spp.name;
+      const modId = parsedSub.moduleName || subName;
       const unit: CompiledIceModule = {
-        moduleName: parsedSub.moduleName || subName,
+        moduleName: modId,
+        ownVerilog: subVer,
         verilogCode: subVer,
         ports: parsedSub.ports,
         parameters: parsedSub.parameters,
         portAliasMap: alias,
+        helperModuleMap: [],
         helperModules: [],
         isTimerOrClock: false,
       };
       subBlockUnits.set(b.id, { unit, instName: `u_${sanitizeVerilogIdentifier(b.id.slice(0, 8), 's')}` });
-      helperModules.push(subVer);
+      helperModulesByName.set(modId, subVer);
     } else if (mergedDeps[b.type]) {
-      const subUnit = compileDependencyToVerilog(b.type, mergedDeps[b.type], mergedDeps, usedModuleNames, depth + 1);
+      const subUnit = compileDependencyToVerilog(
+        b.type,
+        mergedDeps[b.type],
+        mergedDeps,
+        usedModuleNames,
+        depth + 1,
+        compiledCache
+      );
       subBlockUnits.set(b.id, { unit: subUnit, instName: `u_${sanitizeVerilogIdentifier(b.id.slice(0, 8), 'd')}` });
-      helperModules.push(subUnit.verilogCode, ...subUnit.helperModules);
+      helperModulesByName.set(subUnit.moduleName, subUnit.ownVerilog);
+      for (const hm of subUnit.helperModuleMap) {
+        if (!helperModulesByName.has(hm.moduleName)) {
+          helperModulesByName.set(hm.moduleName, hm.verilog);
+        }
+      }
     }
   }
 
-  // Resolve internal wireless tunnels (outputLabel -> inputLabel) inside composite dependency
-  const effectiveWires = resolveIceLabelTunnels(blocks, wires);
+  // Resolve internal wireless tunnels (outputLabel / inputLabel) inside composite dependency
+  const effectiveWires = resolvedDepWires;
   const hasClockPort = ports.some((p) => p.type === 'clock');
   let implicitClkId = ports.find((p) => p.type === 'clock')?.id;
 
@@ -657,12 +686,19 @@ function compileDependencyToVerilog(
     const tgtBlk = blocks.find((b) => b.id === w.target.block);
     if (!srcBlk || !tgtBlk) return;
 
-    if ((srcBlk.type === 'basic.constant' || srcBlk.type === 'basic.memory') && subBlockUnits.has(tgtBlk.id)) {
+    const paramOrConstExpr =
+      (srcBlk.type === 'basic.constant' || srcBlk.type === 'basic.memory')
+        ? !srcBlk.data?.local && portAliasMap[srcBlk.id]
+          ? portAliasMap[srcBlk.id]
+          : String(srcBlk.data?.value ?? '0').trim() || '0'
+        : null;
+
+    if (paramOrConstExpr !== null && subBlockUnits.has(tgtBlk.id)) {
       const sub = subBlockUnits.get(tgtBlk.id)!;
       const mappedPort = sub.unit.portAliasMap[w.target.port] || sanitizeVerilogIdentifier(w.target.port, 'p');
       if (sub.unit.parameters.some((p) => p.name === mappedPort)) {
         const cur = subParamBindings.get(tgtBlk.id) || {};
-        cur[mappedPort] = String(srcBlk.data?.value ?? '0').trim() || '0';
+        cur[mappedPort] = paramOrConstExpr;
         subParamBindings.set(tgtBlk.id, cur);
         return;
       }
@@ -676,10 +712,10 @@ function compileDependencyToVerilog(
         const pName = portAliasMap[srcBlk.id];
         width = ports.find((p) => p.id === pName)?.width ?? 1;
         wName = pName;
-      } else if (srcBlk.type === 'basic.constant') {
+      } else if (paramOrConstExpr !== null) {
         width = 32;
         wName = `w_const_${idx}`;
-        netDeclSet.add(`  wire [31:0] ${wName} = ${String(srcBlk.data?.value ?? '0').trim() || '0'};`);
+        netDeclSet.add(`  wire [31:0] ${wName} = ${paramOrConstExpr};`);
       } else {
         const sub = subBlockUnits.get(srcBlk.id);
         const mappedPort = sub?.unit.portAliasMap[w.source.port] || sanitizeVerilogIdentifier(w.source.port, 'o');
@@ -706,12 +742,15 @@ function compileDependencyToVerilog(
     const paramClause = pEntries.length > 0 ? ` #(${pEntries.join(', ')})` : '';
     const conns = unit.ports.map((p) => {
       if (p.direction === 'output') {
-        const foundKey = Object.keys(unit.portAliasMap).find((k) => unit.portAliasMap[k] === p.id) || p.id;
-        const w =
-          sourceWireName.get(`${blkId}:${p.id}`) ||
-          sourceWireName.get(`${blkId}:${foundKey}`) ||
-          '';
-        return `    .${p.id}(${w})`;
+        const aliasKeys = Object.keys(unit.portAliasMap).filter((k) => unit.portAliasMap[k] === p.id);
+        let w = sourceWireName.get(`${blkId}:${p.id}`);
+        if (!w) {
+          for (const ak of aliasKeys) {
+            w = sourceWireName.get(`${blkId}:${ak}`);
+            if (w) break;
+          }
+        }
+        return `    .${p.id}(${w || ''})`;
       }
       const aliasKeys = Object.keys(unit.portAliasMap).filter((k) => unit.portAliasMap[k] === p.id);
       let connected = targetWireName.get(`${blkId}:${p.id}`);
@@ -745,34 +784,37 @@ function compileDependencyToVerilog(
   });
   const topParamHeader =
     parameters.length > 0
-      ? ` #(\n${parameters.map((p) => `  parameter ${p.name} = ${p.defaultValue}`).join(',\n')}\n)`
+      ? ` #(\n${parameters.map((p) => `  parameter integer ${p.name} = ${p.defaultValue}`).join(',\n')}\n)`
       : '';
 
   const wrapperVerilog = `module ${baseName}${topParamHeader} (\n${
     topPortDecls.length > 0 ? topPortDecls.join(',\n') : '  /* no ports */'
   }\n);\n${Array.from(netDeclSet).join('\n')}\n${subInsts.join('\n\n')}\n${wireAssignments.join('\n')}\nendmodule`;
 
-  const uniqueHelpers = Array.from(new Set(helperModules));
-  return {
+  const helperModuleMap = Array.from(helperModulesByName.entries()).map(([moduleName, verilog]) => ({
+    moduleName,
+    verilog,
+  }));
+  const uniqueHelpers = helperModuleMap.map((h) => h.verilog);
+  const compiledComposite: CompiledIceModule = {
     moduleName: baseName,
+    ownVerilog: wrapperVerilog,
     verilogCode: uniqueHelpers.length > 0 ? `${wrapperVerilog}\n\n${uniqueHelpers.join('\n\n')}` : wrapperVerilog,
     ports,
     parameters,
     portAliasMap,
+    helperModuleMap,
     helperModules: uniqueHelpers,
     isTimerOrClock,
   };
+  compiledCache.set(depKey, compiledComposite);
+  return compiledComposite;
 }
 
 function resolveIceLabelTunnels(
   blocks: IceBlock[],
   wires: IceProjectJson['design']['graph']['wires']
-): {
-  resolvedWires: IceProjectJson['design']['graph']['wires'];
-  resolvedNames: string[];
-} extends never
-  ? never
-  : IceProjectJson['design']['graph']['wires'] {
+): IceProjectJson['design']['graph']['wires'] {
   return resolveIceLabelTunnelsWithNames(blocks, wires).wires;
 }
 
@@ -783,32 +825,34 @@ function resolveIceLabelTunnelsWithNames(
   wires: IceProjectJson['design']['graph']['wires'];
   tunnelNames: string[];
 } {
-  const outputLabels = new Map<string, IceBlock>();
-  const inputLabels = new Map<string, IceBlock>();
+  // In real Icestudio .ice files, basic.inputLabel receives a wire from a driver (w.target.block)
+  // and basic.outputLabel drives wires into sinks (w.source.block) — opposite of intuitive naming.
+  // Indexing both label block types uniformly by wire endpoint direction handles ALL real & test .ice files.
+  const labelBlocks = new Map<string, IceBlock>();
   for (const b of blocks) {
-    if (b.type === 'basic.outputLabel') outputLabels.set(b.id, b);
-    else if (b.type === 'basic.inputLabel') inputLabels.set(b.id, b);
+    if (b.type === 'basic.outputLabel' || b.type === 'basic.inputLabel') {
+      labelBlocks.set(b.id, b);
+    }
   }
 
-  // Group drivers feeding each named outputLabel, and targets fed by each named inputLabel
   const driversByName = new Map<string, Array<{ block: string; port: string }>>();
   const targetsByName = new Map<string, Array<{ block: string; port: string }>>();
   const directWires: IceProjectJson['design']['graph']['wires'] = [];
 
   for (const w of wires) {
-    const isSrcLabel = inputLabels.has(w.source.block);
-    const isTgtLabel = outputLabels.has(w.target.block);
+    const srcLbl = labelBlocks.get(w.source.block);
+    const tgtLbl = labelBlocks.get(w.target.block);
 
-    if (isTgtLabel) {
-      const lblName = (outputLabels.get(w.target.block)?.data?.name || 'label').trim();
+    if (tgtLbl) {
+      const lblName = (tgtLbl.data?.name || 'label').trim();
       const list = driversByName.get(lblName) || [];
       list.push(w.source);
       driversByName.set(lblName, list);
       continue;
     }
 
-    if (isSrcLabel) {
-      const lblName = (inputLabels.get(w.source.block)?.data?.name || 'label').trim();
+    if (srcLbl) {
+      const lblName = (srcLbl.data?.name || 'label').trim();
       const list = targetsByName.get(lblName) || [];
       list.push(w.target);
       targetsByName.set(lblName, list);
@@ -1020,11 +1064,22 @@ export function migrateIceToEcp5WithReport(
     return picked;
   };
 
-  // Track port aliasing per node so top-level .ice wires bind accurately
+  // Track port aliasing & parameters per node so top-level .ice wires bind accurately
   const nodePortAliases = new Map<string, Record<string, string>>();
+  const nodeParamNames = new Map<string, Set<string>>();
   const usedModuleNames = new Set<string>();
+  const compiledDepCache = new Map<string, CompiledIceModule>();
 
-  for (const b of blocks) {
+  // Sort blocks in natural spatial reading order (band-by-band top-to-bottom, left-to-right)
+  // so multi-LED / I/O blocks receive clean ordered names (led, led_1, led_2, led_3)
+  const orderedBlocks = [...blocks].sort((a, b) => {
+    const ay = Math.round((a.position?.y ?? 0) / 100);
+    const by = Math.round((b.position?.y ?? 0) / 100);
+    if (ay !== by) return ay - by;
+    return (a.position?.x ?? 0) - (b.position?.x ?? 0);
+  });
+
+  for (const b of orderedBlocks) {
     if (b.type === 'basic.info' || b.type === 'basic.inputLabel' || b.type === 'basic.outputLabel') {
       continue;
     }
@@ -1206,13 +1261,14 @@ export function migrateIceToEcp5WithReport(
         customVerilog: verilog,
       });
       nodePortAliases.set(b.id, aliases);
+      nodeParamNames.set(b.id, new Set(parsedMod.parameters.map((p) => p.name)));
       continue;
     }
 
     // 5. Icestudio Dependency Block (DFF, Not, Heartbeat, Gates, etc.)
     const dep = deps[b.type];
     if (dep) {
-      const compiled = compileDependencyToVerilog(b.type, dep, deps, usedModuleNames);
+      const compiled = compileDependencyToVerilog(b.type, dep, deps, usedModuleNames, 0, compiledDepCache);
       const title = dep.package?.name || b.data?.name || b.type;
       const paramDefaults: Record<string, string | number | boolean> = {};
       for (const p of compiled.parameters) paramDefaults[p.name] = p.defaultValue;
@@ -1224,13 +1280,14 @@ export function migrateIceToEcp5WithReport(
         titleOverride: title,
         colorThemeOverride: compiled.isTimerOrClock ? 'gold' : 'orange',
         symbolKeyOverride: compiled.isTimerOrClock ? 'pulse_pwm' : 'chip_logic',
-        portsOverride: compiled.ports,
+        portsOverride: [...compiled.ports],
         x,
         y,
         parameterValues: paramDefaults,
         customVerilog: compiled.verilogCode,
       });
       nodePortAliases.set(b.id, compiled.portAliasMap);
+      nodeParamNames.set(b.id, new Set(compiled.parameters.map((p) => p.name)));
       continue;
     }
 
@@ -1258,7 +1315,7 @@ export function migrateIceToEcp5WithReport(
   // Spread any nodes that overlap due to tight Icestudio bounding boxes
   spreadOverlappingNodes(nodes);
 
-  // Convert real resolved wires (including resolved outputLabel -> inputLabel tunnels)
+  // Convert real resolved wires (including resolved inputLabel/outputLabel tunnels)
   const wires: CanvasWire[] = [];
   const wireSeen = new Set<string>();
 
@@ -1272,6 +1329,32 @@ export function migrateIceToEcp5WithReport(
     const mappedSrc = srcAliases[w.source.port] || sanitizeVerilogIdentifier(w.source.port, 'out');
     const mappedTgt = tgtAliases[w.target.port] || sanitizeVerilogIdentifier(w.target.port, 'in');
 
+    // If the wire targets a parameter (e.g. CONST 500 -> Heartbeat 'ms'), expose it as a left-side input pin
+    // on the target block so canvas wiring renders cleanly and binds #(.ms(500)) in generated Verilog.
+    const tgtParams = nodeParamNames.get(tgtNode.id);
+    if (tgtParams?.has(mappedTgt)) {
+      const curPorts = tgtNode.portsOverride || [];
+      if (!curPorts.some((p) => p.id === mappedTgt)) {
+        curPorts.push({
+          id: mappedTgt,
+          name: `${mappedTgt} (param)`,
+          direction: 'input',
+          width: 32,
+          type: 'bus',
+        });
+        tgtNode.portsOverride = curPorts;
+      }
+      if (srcNode.blockId === 'ice_constant') {
+        const constVal = srcNode.parameterValues?.VALUE;
+        if (constVal !== undefined) {
+          tgtNode.parameterValues = {
+            ...tgtNode.parameterValues,
+            [mappedTgt]: /^\d+$/.test(String(constVal)) ? Number(constVal) : constVal,
+          };
+        }
+      }
+    }
+
     const dedupeKey = `${srcNode.id}:${mappedSrc}->${tgtNode.id}:${mappedTgt}`;
     if (wireSeen.has(dedupeKey)) return;
     wireSeen.add(dedupeKey);
@@ -1284,6 +1367,16 @@ export function migrateIceToEcp5WithReport(
       targetPortId: mappedTgt,
     });
   });
+
+  // Ensure any ice_constant driving a block directly below/above it sits cleanly to the left of target
+  for (const w of wires) {
+    const src = nodes.find((n) => n.id === w.sourceNodeId);
+    const tgt = nodes.find((n) => n.id === w.targetNodeId);
+    if (src?.blockId === 'ice_constant' && tgt && tgt.x < src.x + 340) {
+      tgt.x = src.x + 340;
+    }
+  }
+  spreadOverlappingNodes(nodes);
 
   // Detect Icestudio implicit global clock pins (clock ports that were left unwired in .ice)
   const unwiredClockTargets: Array<{ nodeId: string; portId: string }> = [];

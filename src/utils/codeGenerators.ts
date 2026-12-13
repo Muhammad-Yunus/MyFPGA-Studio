@@ -2,6 +2,7 @@ import JSZip from 'jszip';
 import { COLORLIGHT_BOARDS } from '../data/boards';
 import { getIpBlock } from '../data/ipCatalog';
 import { CanvasNode, FpgaProject, IceProjectJson, IpBlockDefinition, PinAssignment } from '../types/fpga';
+import { parsePortSliceId, resolvePortWithSlice } from './portSlice';
 import { parseVerilogModule, rewriteVerilogModuleName, sanitizeVerilogIdentifier } from './verilogParser';
 
 export const CONNECTOR_BLOCK_IDS = new Set([
@@ -12,6 +13,7 @@ export const CONNECTOR_BLOCK_IDS = new Set([
   'ice_input_pin',
   'ice_output_pin',
   'ice_constant',
+  'basic_info',
 ]);
 
 export function generateLpfContent(project: FpgaProject): string {
@@ -121,26 +123,39 @@ function resolveConnectorAssignments(
   }
 
   if (bid === 'hub75_j1_output') {
-    if (portId === 'hub75_rgb') {
-      const rgbPinOrder = ['hub75_r0', 'hub75_g0', 'hub75_b0', 'hub75_r1', 'hub75_g1', 'hub75_b1'];
-      rgbPinOrder.forEach((pinName, bitIdx) => {
-        const p = findMatchingPin(pins, [pinName], 'OUTPUT');
-        if (p) {
-          const sig = sanitizeVerilogIdentifier(p.signalName);
-          drivenTopOutputs.add(sig);
-          stmts.push(`  assign ${sig} = ${netName}[${bitIdx}];`);
+    const rgbPinOrder = ['hub75_r0', 'hub75_g0', 'hub75_b0', 'hub75_r1', 'hub75_g1', 'hub75_b1'];
+    const syncPinOrder = ['hub75_a', 'hub75_clk', 'hub75_lat', 'hub75_oe'];
+    const slice = parsePortSliceId(portId);
+    const targetOrder =
+      slice.baseId === 'hub75_rgb'
+        ? rgbPinOrder
+        : slice.baseId === 'hub75_sync'
+        ? syncPinOrder
+        : null;
+
+    if (targetOrder) {
+      if (!slice.isSlice) {
+        targetOrder.forEach((pinName, bitIdx) => {
+          const p = findMatchingPin(pins, [pinName], 'OUTPUT');
+          if (p) {
+            const sig = sanitizeVerilogIdentifier(p.signalName);
+            drivenTopOutputs.add(sig);
+            stmts.push(`  assign ${sig} = ${netName}[${bitIdx}];`);
+          }
+        });
+      } else {
+        for (let bitIdx = slice.lsb; bitIdx <= slice.msb; bitIdx++) {
+          const pinName = targetOrder[bitIdx];
+          if (!pinName) continue;
+          const p = findMatchingPin(pins, [pinName], 'OUTPUT');
+          if (p) {
+            const sig = sanitizeVerilogIdentifier(p.signalName);
+            drivenTopOutputs.add(sig);
+            const rhs = slice.width === 1 ? netName : `${netName}[${bitIdx - slice.lsb}]`;
+            stmts.push(`  assign ${sig} = ${rhs};`);
+          }
         }
-      });
-    } else if (portId === 'hub75_sync') {
-      const syncPinOrder = ['hub75_a', 'hub75_clk', 'hub75_lat', 'hub75_oe'];
-      syncPinOrder.forEach((pinName, bitIdx) => {
-        const p = findMatchingPin(pins, [pinName], 'OUTPUT');
-        if (p) {
-          const sig = sanitizeVerilogIdentifier(p.signalName);
-          drivenTopOutputs.add(sig);
-          stmts.push(`  assign ${sig} = ${netName}[${bitIdx}];`);
-        }
-      });
+      }
     }
     return stmts;
   }
@@ -273,9 +288,11 @@ export function generateTopVerilog(
   });
 
   // 1-to-Many fanout-safe net map: one canonical wire per driven source port
-  // Also collect constant-to-parameter wires so module parameters receive constant values cleanly
+  // Also collect constant-to-parameter wires and sub-bus slice connections cleanly
   const sourceNetMap = new Map<string, { netName: string; width: number }>();
   const targetNetMap = new Map<string, string>();
+  const targetSliceMap = new Map<string, Array<{ msb: number; lsb: number; expr: string }>>();
+  const connectorSliceWires = new Map<string, Array<{ portId: string; expr: string }>>();
   const paramWireOverrides = new Map<string, string>(); // key `${nodeId}:${paramName}` -> value literal
   const wireDecls: string[] = [];
 
@@ -293,12 +310,12 @@ export function generateTopVerilog(
       ? tgtParsed.ports
       : tgtDef?.ports || [];
 
-    // Check if target port is actually a Verilog module parameter (e.g. Icestudio constant wired to param port)
-    const targetIsPort = tgtActivePorts.some((p) => p.id === w.targetPortId);
-    const targetIsParam = Boolean(tgtMod && tgtMod.declaredParams.has(w.targetPortId));
-    if (!targetIsPort && targetIsParam && srcNode?.blockId === 'ice_constant') {
+    // Check if target port is a Verilog module parameter (e.g. Icestudio constant wired to param port)
+    const tgtBaseId = parsePortSliceId(w.targetPortId).baseId;
+    const targetIsParam = Boolean(tgtMod && tgtMod.declaredParams.has(tgtBaseId));
+    if (targetIsParam && srcNode?.blockId === 'ice_constant') {
       paramWireOverrides.set(
-        `${w.targetNodeId}:${w.targetPortId}`,
+        `${w.targetNodeId}:${tgtBaseId}`,
         String(srcNode.parameterValues?.VALUE ?? '0').trim() || '0'
       );
       return;
@@ -308,27 +325,53 @@ export function generateTopVerilog(
     const srcParsed = srcNode && srcDef && !CONNECTOR_BLOCK_IDS.has(srcDef.id)
       ? parseVerilogModule(srcNode.customVerilog || srcDef.verilogModule)
       : null;
-    const srcPort =
-      srcNode?.portsOverride?.find((p) => p.id === w.sourcePortId) ||
-      srcParsed?.ports.find((p) => p.id === w.sourcePortId) ||
-      srcDef?.ports.find((p) => p.id === w.sourcePortId);
+    const srcPorts = srcNode?.portsOverride?.length
+      ? srcNode.portsOverride
+      : srcParsed?.ports.length
+      ? srcParsed.ports
+      : srcDef?.ports || [];
+    const resolvedSrc = resolvePortWithSlice(srcPorts, w.sourcePortId);
+    const srcBaseId = resolvedSrc?.basePort.id || parsePortSliceId(w.sourcePortId).baseId;
+    const srcSlice = resolvedSrc?.slice || parsePortSliceId(w.sourcePortId);
 
-    const srcKey = `${w.sourceNodeId}:${w.sourcePortId}`;
+    const srcKey = `${w.sourceNodeId}:${srcBaseId}`;
     let entry = sourceNetMap.get(srcKey);
     if (!entry) {
-      const width = srcPort?.width ?? 1;
+      const width = resolvedSrc?.basePort.width ?? 1;
       const instSlug = sanitizeVerilogIdentifier(
         srcNode?.instanceName.toLowerCase() || 'src',
         'n'
       );
-      const portSlug = sanitizeVerilogIdentifier(w.sourcePortId.toLowerCase(), 'p');
+      const portSlug = sanitizeVerilogIdentifier(srcBaseId.toLowerCase(), 'p');
       const netName = `net_${instSlug}_${portSlug}`;
       entry = { netName, width };
       sourceNetMap.set(srcKey, entry);
       const range = width > 1 ? `[${width - 1}:0] ` : '';
       wireDecls.push(`  wire ${range}${netName};`);
     }
-    targetNetMap.set(`${w.targetNodeId}:${w.targetPortId}`, entry.netName);
+
+    const srcExpr = srcSlice.isSlice
+      ? srcSlice.width === 1
+        ? `${entry.netName}[${srcSlice.lsb}]`
+        : `${entry.netName}[${srcSlice.msb}:${srcSlice.lsb}]`
+      : entry.netName;
+
+    const resolvedTgt = resolvePortWithSlice(tgtActivePorts, w.targetPortId);
+    const tgtSlice = resolvedTgt?.slice || parsePortSliceId(w.targetPortId);
+    if (tgtSlice.isSlice) {
+      if (tgtNode && CONNECTOR_BLOCK_IDS.has(tgtNode.blockId)) {
+        const list = connectorSliceWires.get(tgtNode.id) || [];
+        list.push({ portId: w.targetPortId, expr: srcExpr });
+        connectorSliceWires.set(tgtNode.id, list);
+      } else {
+        const tKey = `${w.targetNodeId}:${tgtSlice.baseId}`;
+        const list = targetSliceMap.get(tKey) || [];
+        list.push({ msb: tgtSlice.msb, lsb: tgtSlice.lsb, expr: srcExpr });
+        targetSliceMap.set(tKey, list);
+      }
+    } else {
+      targetNetMap.set(`${w.targetNodeId}:${w.targetPortId}`, srcExpr);
+    }
   });
 
   // Also ensure connector input ports wired from logic declare nets cleanly if not already declared
@@ -371,6 +414,19 @@ export function generateTopVerilog(
         }
       }
     }
+
+    const sliceWires = connectorSliceWires.get(node.id) || [];
+    for (const sw of sliceWires) {
+      postAssigns.push(
+        ...resolveConnectorAssignments(
+          node,
+          sw.portId,
+          sw.expr,
+          uniquePins,
+          drivenTopOutputs
+        )
+      );
+    }
   }
 
   // Tie any remaining undriven top-level output pins cleanly to 1'b0 so nextpnr-ecp5 never rejects unconstrained/undriven pads
@@ -387,7 +443,12 @@ export function generateTopVerilog(
     if (!def) continue;
 
     if (CONNECTOR_BLOCK_IDS.has(def.id)) {
-      instantiations.push(`  // Physical I/O Mapping: ${node.titleOverride || def.title} (${node.instanceName})`);
+      if (def.id === 'basic_info') {
+        const noteText = String(node.parameterValues?.INFO || '').replace(/\r?\n/g, ' ');
+        instantiations.push(`  // Note (${node.instanceName}): ${noteText}`);
+      } else {
+        instantiations.push(`  // Physical I/O Mapping: ${node.titleOverride || def.title} (${node.instanceName})`);
+      }
       continue;
     }
 
@@ -417,14 +478,54 @@ export function generateTopVerilog(
         return `    .${k}("${v}")`;
       });
 
+    const instName = sanitizeVerilogIdentifier(node.instanceName.toLowerCase(), 'u');
     const paramBlock = params.length > 0 ? ` #(\n${params.join(',\n')}\n  )` : '';
     const portConns = activePorts.map((p) => {
-      if (p.direction === 'output' || p.direction === 'inout') {
+      if (p.direction === 'output') {
         const driven = sourceNetMap.get(`${node.id}:${p.id}`)?.netName;
         return `    .${p.id}(${driven || ''})`;
       }
+      if (p.direction === 'inout') {
+        const bidir =
+          sourceNetMap.get(`${node.id}:${p.id}`)?.netName ||
+          targetNetMap.get(`${node.id}:${p.id}`);
+        return `    .${p.id}(${bidir || ''})`;
+      }
       const connectedNet = targetNetMap.get(`${node.id}:${p.id}`);
       if (connectedNet) return `    .${p.id}(${connectedNet})`;
+
+      const slices = targetSliceMap.get(`${node.id}:${p.id}`);
+      if (slices && slices.length > 0) {
+        const busWire = `net_in_${instName}_${sanitizeVerilogIdentifier(p.id.toLowerCase(), 'p')}`;
+        const range = p.width > 1 ? `[${p.width - 1}:0] ` : '';
+        wireDecls.push(`  wire ${range}${busWire};`);
+
+        const covered = new Uint8Array(p.width);
+        for (const s of slices) {
+          const sliceSel = s.msb === s.lsb ? `[${s.lsb}]` : `[${s.msb}:${s.lsb}]`;
+          preAssigns.push(`  assign ${busWire}${sliceSel} = ${s.expr};`);
+          for (let b = s.lsb; b <= s.msb && b < p.width; b++) {
+            covered[b] = 1;
+          }
+        }
+        // Tie any remaining undriven bits of the sliced bus to 0
+        let b = 0;
+        while (b < p.width) {
+          if (covered[b]) {
+            b++;
+            continue;
+          }
+          const lo = b;
+          while (b + 1 < p.width && !covered[b + 1]) b++;
+          const hi = b;
+          const w = hi - lo + 1;
+          const sel = hi === lo ? `[${lo}]` : `[${hi}:${lo}]`;
+          preAssigns.push(`  assign ${busWire}${sel} = ${w}'d0;`);
+          b++;
+        }
+        return `    .${p.id}(${busWire})`;
+      }
+
       // Tie unconnected active-low reset high so modules don't lock in reset
       const isActiveLowReset =
         p.width === 1 &&
@@ -435,7 +536,6 @@ export function generateTopVerilog(
       return `    .${p.id}(${defaultTie})`;
     });
 
-    const instName = sanitizeVerilogIdentifier(node.instanceName.toLowerCase(), 'u');
     instantiations.push(
       `  ${modUnit.moduleName}${paramBlock} ${instName} (\n${portConns.join(',\n')}\n  );`
     );
@@ -508,8 +608,25 @@ export function buildProjectSourceBundle(
   };
 
   const resolvedModules = resolveNodeModules(project, customBlocks);
+  const emittedModuleNames = new Set<string>();
+  const moduleBlockRegex = /(?:^|\n)(\s*module\s+([a-zA-Z_][a-zA-Z0-9_$]*)[\s\S]*?\bendmodule\b)/g;
+
   for (const unit of resolvedModules.values()) {
-    files[unit.filename] = unit.verilogCode;
+    const blocks: string[] = [];
+    let match: RegExpExecArray | null;
+    moduleBlockRegex.lastIndex = 0;
+    while ((match = moduleBlockRegex.exec(unit.verilogCode)) !== null) {
+      const blockText = match[1].trim();
+      const modName = match[2];
+      if (!emittedModuleNames.has(modName)) {
+        emittedModuleNames.add(modName);
+        blocks.push(blockText);
+      }
+    }
+    const dedupedCode = blocks.length > 0 ? blocks.join('\n\n') : unit.verilogCode;
+    if (dedupedCode.trim()) {
+      files[unit.filename] = dedupedCode;
+    }
   }
 
   for (const node of project.nodes) {
