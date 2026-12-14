@@ -1662,28 +1662,32 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       <div className="flex-1 flex min-h-0 relative">
         <div
           ref={canvasRef}
+          data-canvas-bg="true"
           onMouseDown={handleCanvasMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
           onDragOver={(e) => e.preventDefault()}
           onDrop={handleDropOnCanvas}
-          className={`flex-1 bg-[#F8FAFC] relative overflow-hidden select-none ${
+          style={{
+            backgroundColor: '#FFFFFF',
+            backgroundImage:
+              'linear-gradient(to right, rgba(100, 116, 139, 0.22) 1px, transparent 1px), ' +
+              'linear-gradient(to bottom, rgba(100, 116, 139, 0.22) 1px, transparent 1px), ' +
+              'linear-gradient(to right, rgba(0, 151, 157, 0.11) 1px, transparent 1px), ' +
+              'linear-gradient(to bottom, rgba(0, 151, 157, 0.11) 1px, transparent 1px)',
+            backgroundSize: `${100 * zoom}px ${100 * zoom}px, ${100 * zoom}px ${100 * zoom}px, ${20 * zoom}px ${20 * zoom}px, ${20 * zoom}px ${20 * zoom}px`,
+            backgroundPosition: `${pan.x}px ${pan.y}px`,
+          }}
+          className={`flex-1 relative overflow-hidden select-none ${
             tool === 'pan' ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
           }`}
         >
-          {/* Transformed World with 20px Snap / 100px Major Schematic Grid Lines */}
+          {/* Transformed World (transparent over full-bleed infinite grid) */}
           <div
             data-canvas-bg="true"
-            className="absolute top-0 left-0 w-[3000px] h-[2000px] origin-top-left border border-slate-200/90"
+            className="absolute top-0 left-0 w-[3000px] h-[2000px] origin-top-left"
             style={{
               transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-              backgroundColor: '#FFFFFF',
-              backgroundImage:
-                'linear-gradient(to right, rgba(100, 116, 139, 0.22) 1px, transparent 1px), ' +
-                'linear-gradient(to bottom, rgba(100, 116, 139, 0.22) 1px, transparent 1px), ' +
-                'linear-gradient(to right, rgba(0, 151, 157, 0.11) 1px, transparent 1px), ' +
-                'linear-gradient(to bottom, rgba(0, 151, 157, 0.11) 1px, transparent 1px)',
-              backgroundSize: '100px 100px, 100px 100px, 20px 20px, 20px 20px',
             }}
           >
             {/* SVG Vivado-Style Orthogonal Wire Layer */}
@@ -2631,16 +2635,16 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
               {drawerMode !== 'collapsed' && activeDockTab === 'catalog' && (
                 <div
-                  className={`px-4 py-3 overflow-y-auto overflow-x-hidden transition-all ${
-                    drawerMode === 'expanded' ? 'max-h-[300px]' : 'max-h-[126px]'
+                  className={`px-3 py-2 overflow-y-auto overflow-x-hidden transition-all ${
+                    drawerMode === 'expanded' ? 'max-h-[280px]' : 'max-h-[118px]'
                   }`}
                 >
                   {catalogQuickBlocks.length === 0 ? (
-                    <div className="py-6 text-center text-xs text-slate-500">
+                    <div className="py-5 text-center text-xs text-slate-500">
                       No IP blocks match &ldquo;{catalogSearch}&rdquo;.
                     </div>
                   ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 gap-2">
+                    <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-8 lg:grid-cols-10 gap-1.5">
                       {catalogQuickBlocks.map((block) => {
                         const palette = THEME_BLOCK_COLORS[block.colorTheme];
                         return (
@@ -2661,14 +2665,14 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                               borderColor: palette.border,
                             }}
                             title={`${block.title} — ${block.subtitle}`}
-                            className="h-[78px] rounded-md border shadow-xs cursor-grab active:cursor-grabbing flex flex-col items-center justify-center px-2 py-1.5 text-center hover:brightness-105 transition-all"
+                            className="h-[52px] rounded border shadow-2xs cursor-grab active:cursor-grabbing flex flex-col items-center justify-center gap-0.5 px-1.5 py-1 text-center hover:brightness-105 transition-all"
                           >
                             <HardwareSymbol
                               symbolKey={block.symbolKey}
                               stroke={palette.text}
-                              className="w-8 h-8 mb-1 shrink-0"
+                              className="w-5 h-5 shrink-0"
                             />
-                            <span className="text-[10.5px] font-medium leading-tight truncate w-full">
+                            <span className="text-[10px] font-medium leading-tight truncate w-full">
                               {block.title}
                             </span>
                           </div>
