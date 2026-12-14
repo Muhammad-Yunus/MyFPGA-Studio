@@ -1,13 +1,25 @@
 import http from 'http';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createApp } from '../server';
+import {
+  buildColorlightFlashArgs,
+  classifyOpenFpgaLoaderOutput,
+  createApp,
+  validateFlashOptionsInput,
+} from '../server';
 import { INITIAL_PROJECTS } from '../src/data/sampleProjects';
 import { createDatabase } from '../src/db/index';
 import { createRepository } from '../src/db/repository';
 import { FpgaProject, IpBlockDefinition } from '../src/types/fpga';
 import { buildProjectSourceBundle, generateLpfContent, generateTopVerilog } from '../src/utils/codeGenerators';
 import { verifyProjectPreflight } from '../src/utils/rtlVerifier';
-import { parseToolchainLogs, parseVerilogModule, rewriteVerilogModuleName, sanitizeVerilogIdentifier } from '../src/utils/verilogParser';
+import {
+  parseToolchainLogs,
+  parseVerilogModule,
+  rewriteVerilogModuleName,
+  sanitizeVerilogIdentifier,
+  sanitizeVerilogModuleSource,
+  sanitizeVerilogZeroWidthLiterals,
+} from '../src/utils/verilogParser';
 import { SAMPLE_ICE_FILES, migrateIceToEcp5WithReport, parseIceFile } from '../src/utils/iceParser';
 import { computeCompactTidyLayout } from '../src/utils/canvasLayout';
 import { getExpandedSubPorts, parsePortSliceId } from '../src/utils/portSlice';
@@ -759,7 +771,192 @@ describe('Icestudio Essential & Core IP Collections Catalog Integrity', () => {
   });
 });
 
+describe('Toolchain Diagnostics, Verilog Compatibility & DB FK Protection', () => {
+  let closeDb: (() => void) | null = null;
+  let server: http.Server | null = null;
 
+  afterEach(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+      server = null;
+    }
+    if (closeDb) {
+      closeDb();
+      closeDb = null;
+    }
+  });
 
+  it('sanitizes zero-width integer literals, escapes reserved Verilog gate names, and filters stale override/parameter ports', () => {
+    expect(sanitizeVerilogZeroWidthLiterals("assign q = 0'b1; wire [9:0] x = 10'b0;")).toBe(
+      "assign q = 1'b1; wire [9:0] x = 10'b0;"
+    );
+    expect(sanitizeVerilogIdentifier('not', 'ip')).toBe('ip_not');
+    expect(sanitizeVerilogModuleSource("module not(input a, output y); assign y = 0'b1 ^ a; endmodule")).toContain(
+      "module ip_not(input a, output y); assign y = 1'b1 ^ a; endmodule"
+    );
 
+    const proj = structuredClone(INITIAL_PROJECTS[0]) as FpgaProject;
+    proj.nodes = [
+      { id: 'n-brd', blockId: 'board_colorlight_5a75e', instanceName: 'brd', x: 0, y: 0, parameterValues: {} },
+      {
+        id: 'n-cnt',
+        blockId: 'ice_prescalern',
+        instanceName: 'u_pre',
+        x: 200,
+        y: 0,
+        parameterValues: { N: 22 },
+        portsOverride: [
+          { id: 'clk_in', name: 'clk_in', direction: 'input', width: 1, type: 'clock' },
+          { id: 'N', name: 'N', direction: 'input', width: 8, type: 'bus' }, // parameter pseudo-port
+          { id: 'stale_port', name: 'stale_port', direction: 'input', width: 1, type: 'bit' }, // stale port
+          { id: 'clk_out', name: 'clk_out', direction: 'output', width: 1, type: 'clock' },
+        ],
+      },
+    ];
+    proj.wires = [
+      { id: 'w1', sourceNodeId: 'n-brd', sourcePortId: 'clk_25m', targetNodeId: 'n-cnt', targetPortId: 'clk_in' },
+    ];
+    const topV = generateTopVerilog(proj);
+    expect(topV).toContain('.clk_in(');
+    expect(topV).toContain('.N(22)');
+    expect(topV).not.toContain('.N(8\'d0)');
+    expect(topV).not.toContain('.stale_port(');
+  });
+
+  it('builds dynamic Colorlight / Icestudio-compatible openFPGALoader args and classifies hardware failure modes', () => {
+    const autoArgs = buildColorlightFlashArgs({
+      mode: 'sram',
+      cable: 'auto',
+      freqHz: 100000,
+      pins: '1:2:0:3',
+      cableIndex: 0,
+      boardsSupport: { colorlight5a75e: true, colorlight: false },
+    });
+    expect(autoArgs.args).toEqual([
+      '-b',
+      'colorlight-5a-75e',
+      '--pins',
+      '1:2:0:3',
+      '--freq',
+      '100000',
+      '--cable-index',
+      '0',
+      'design.bit',
+    ]);
+
+    const icestudioArgs = buildColorlightFlashArgs({
+      mode: 'flash',
+      cable: 'auto',
+      icestudioCompat: true,
+      boardsSupport: { colorlight5a75e: true, colorlight: false },
+    });
+    expect(icestudioArgs.args).toEqual([
+      '-c',
+      'ft2232',
+      '--fpga-part',
+      'LFE5U-25F-6BG256C',
+      '--freq',
+      '100000',
+      '-f',
+      'design.bit',
+    ]);
+
+    expect(validateFlashOptionsInput({ pins: 'bad-pins' }).valid).toBe(false);
+    expect(validateFlashOptionsInput({ cable: 'ft2232; rm -rf /' }).valid).toBe(false);
+
+    const tdoStuck = classifyOpenFpgaLoaderOutput(['Jtag: TDO is stuck at 0']);
+    expect(tdoStuck.status).toBe('tdo_stuck_0');
+    expect(tdoStuck.hints[0].code).toBe('tdo_stuck_0');
+
+    const busy = classifyOpenFpgaLoaderOutput(['unable to claim usb device']);
+    expect(busy.status).toBe('device_busy');
+
+    const corruptId = classifyOpenFpgaLoaderOutput(['idcode = 0x60400202']);
+    expect(corruptId.status).toBe('wrong_idcode');
+    expect(corruptId.hints[0].detail).toContain('0x41111043');
+
+    const goodId = classifyOpenFpgaLoaderOutput(['index 0: idcode 0x41111043', 'manufacturer Lattice']);
+    expect(goodId.status).toBe('detected_ecp5');
+  });
+
+  it('guards insertBuildJob against FK constraint crashes and exposes /api/toolchain/doctor & /api/toolchain/detect', async () => {
+    const handle = createDatabase(':memory:');
+    closeDb = handle.close;
+    const repo = createRepository(handle);
+    const app = createApp(repo);
+    server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // Repository rejects unknown projectId cleanly before hitting raw SqliteError
+    expect(() =>
+      repo.insertBuildJob({
+        id: 'job_orphan',
+        projectId: 'non_existent_project',
+        action: 'verify',
+        runner: 'host-toolchain',
+        status: 'error',
+        targetFreqMhz: 50,
+        achievedFreqMhz: null,
+        lutsUsed: null,
+        ebrUsed: null,
+        pllUsed: null,
+        wnsNs: null,
+        tnsNs: null,
+        bitstreamBytes: null,
+        logs: { yosys: [], nextpnr: [], ecppack: [], openFPGALoader: [] },
+        createdAt: new Date().toISOString(),
+      })
+    ).toThrow(/does not exist/);
+
+    const docRes = await fetch(`${baseUrl}/api/toolchain/doctor`);
+    expect(docRes.status).toBe(200);
+    const doc = (await docRes.json()) as {
+      available: boolean;
+      resolvedPaths: Record<string, string | null>;
+      boardsSupport: { colorlight5a75e: boolean; fallbackMode: boolean };
+      hints: Array<{ code: string }>;
+    };
+    expect(typeof doc.available).toBe('boolean');
+    expect(doc.resolvedPaths).toHaveProperty('yosys');
+    expect(doc.resolvedPaths).toHaveProperty('openFPGALoader');
+
+    const statusRes = await fetch(`${baseUrl}/api/toolchain/status`);
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as { doctor?: unknown };
+    expect(statusJson.doctor).toBeDefined();
+
+    const detectRes = await fetch(`${baseUrl}/api/toolchain/detect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cable: 'ft2232', freqHz: 100000 }),
+    });
+    expect([200, 503]).toContain(detectRes.status);
+    const detectJson = (await detectRes.json()) as {
+      status: string;
+      expectedIdcode: string;
+      hints: Array<{ code: string }>;
+    };
+    expect(detectJson.expectedIdcode).toBe('0x41111043');
+    expect(Array.isArray(detectJson.hints)).toBe(true);
+
+    // Invalid flash options rejected cleanly even when verifying/flashing
+    const flashRes = await fetch(`${baseUrl}/api/toolchain/flash`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId: 'unknown_proj', pins: 'bad' }),
+    });
+    expect([400, 404, 503]).toContain(flashRes.status);
+
+    // Verify endpoint returns 404 (not raw SqliteError 500) or 503 cleanly for unknown project
+    const verifyRes = await fetch(`${baseUrl}/api/toolchain/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId: 'missing_proj_xyz', files: { 'top.v': 'module top(); endmodule' } }),
+    });
+    expect([404, 503]).toContain(verifyRes.status);
+  });
+});
 

@@ -8,11 +8,30 @@ import { promisify } from 'util';
 import express, { Express, Request, Response } from 'express';
 import { createDatabase } from './src/db/index';
 import { createRepository, Ecp5Repository } from './src/db/repository';
-import { BuildJobRecord, FpgaProject, IpBlockDefinition } from './src/types/fpga';
+import {
+  BuildJobRecord,
+  DiagnosticHint,
+  FpgaProject,
+  IpBlockDefinition,
+  JtagDetectResult,
+  ToolchainDoctorReport,
+} from './src/types/fpga';
 import { parseToolchainLogs, parseVerilogModule, sanitizeVerilogIdentifier } from './src/utils/verilogParser';
 
 const execFileAsync = promisify(execFile);
 const HOST_WORKSPACE_ROOT = path.resolve(os.tmpdir(), 'ecp5-studio-host-workspaces');
+const EXPECTED_ECP5_IDCODE = '0x41111043';
+
+const ALLOWED_CABLE_REGEX = /^[a-zA-Z0-9_-]{1,32}$/;
+const ALLOWED_PINS_REGEX = /^\d{1,2}:\d{1,2}:\d{1,2}:\d{1,2}$/;
+
+export interface ToolchainContext {
+  ossCadSuiteRoot: string | null;
+  foundLocalSuite: boolean;
+  binDir: string | null;
+  libDir: string | null;
+  env: NodeJS.ProcessEnv;
+}
 
 function sanitizeSlug(raw: string, fallback = 'project'): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
@@ -30,40 +49,573 @@ function resolveConfinedPath(baseDir: string, relPath: string): string | null {
   return target;
 }
 
-async function probeBinaryVersion(bin: string, args: string[]): Promise<string | null> {
+export function resolveToolchainContext(cwd = process.cwd()): ToolchainContext {
+  const envCopy: NodeJS.ProcessEnv = { ...process.env };
+  const candidateRoots = [
+    process.env.OSS_CAD_SUITE_ROOT?.trim(),
+    path.resolve(cwd, 'tools', 'oss-cad-suite'),
+  ].filter((v): v is string => Boolean(v));
+
+  let chosenRoot: string | null = null;
+  let binDir: string | null = null;
+  let libDir: string | null = null;
+
+  for (const root of candidateRoots) {
+    const absRoot = path.resolve(root);
+    const candBin = path.join(absRoot, 'bin');
+    if (fs.existsSync(candBin) && fs.statSync(candBin).isDirectory()) {
+      chosenRoot = absRoot;
+      binDir = candBin;
+      const candLib = path.join(absRoot, 'lib');
+      if (fs.existsSync(candLib) && fs.statSync(candLib).isDirectory()) {
+        libDir = candLib;
+      }
+      break;
+    }
+  }
+
+  if (chosenRoot && binDir) {
+    const prepend = [binDir, libDir].filter((x): x is string => Boolean(x));
+    const currentPath = envCopy.PATH || envCopy.Path || '';
+    const mergedPath = [...prepend, currentPath].filter(Boolean).join(path.delimiter);
+    envCopy.PATH = mergedPath;
+    if (process.platform === 'win32') {
+      envCopy.Path = mergedPath;
+    }
+    envCopy.YOSYSHQ_ROOT = envCopy.YOSYSHQ_ROOT || chosenRoot;
+
+    const pyCandidates = [
+      path.join(chosenRoot, 'bin', process.platform === 'win32' ? 'python3.exe' : 'python3'),
+      path.join(chosenRoot, 'bin', process.platform === 'win32' ? 'python.exe' : 'python'),
+    ];
+    if (!envCopy.PYTHON_EXECUTABLE) {
+      const py = pyCandidates.find((p) => fs.existsSync(p));
+      if (py) envCopy.PYTHON_EXECUTABLE = py;
+    }
+
+    if (!envCopy.OPENFPGALOADER_SOJ_DIR) {
+      const sojCandidates = [
+        path.join(chosenRoot, 'share', 'openFPGALoader'),
+        path.join(chosenRoot, 'lib', 'openFPGALoader'),
+      ];
+      const soj = sojCandidates.find((p) => fs.existsSync(p));
+      if (soj) envCopy.OPENFPGALOADER_SOJ_DIR = soj;
+    }
+  }
+
+  return {
+    ossCadSuiteRoot: chosenRoot,
+    foundLocalSuite: Boolean(chosenRoot && binDir),
+    binDir,
+    libDir,
+    env: envCopy,
+  };
+}
+
+export function resolveToolBinary(
+  name: string,
+  ctx: ToolchainContext
+): { binPath: string; resolvedFromSuite: boolean } {
+  if (ctx.binDir) {
+    const candidates =
+      process.platform === 'win32'
+        ? [`${name}.exe`, `${name}.cmd`, `${name}.bat`, name]
+        : [name];
+    for (const fname of candidates) {
+      const full = path.join(ctx.binDir, fname);
+      if (fs.existsSync(full)) {
+        return { binPath: full, resolvedFromSuite: true };
+      }
+    }
+  }
+  return { binPath: name, resolvedFromSuite: false };
+}
+
+function buildSpawnInvocation(
+  binPath: string,
+  args: string[]
+): { command: string; commandArgs: string[] } {
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)) {
+    return {
+      command: 'cmd.exe',
+      commandArgs: ['/d', '/s', '/c', binPath, ...args],
+    };
+  }
+  return {
+    command: binPath,
+    commandArgs: args,
+  };
+}
+
+async function probeBinaryVersion(
+  name: string,
+  args: string[],
+  ctx: ToolchainContext
+): Promise<{ version: string | null; binPath: string; error?: string }> {
+  const { binPath } = resolveToolBinary(name, ctx);
+  const { command, commandArgs } = buildSpawnInvocation(binPath, args);
   try {
-    const { stdout, stderr } = await execFileAsync(bin, args, { timeout: 2500 });
-    const firstLine = (stdout || stderr || '').split(/\r?\n/).find((l) => l.trim().length > 0);
-    return firstLine?.trim() || bin;
-  } catch {
-    return null;
+    const { stdout, stderr } = await execFileAsync(command, commandArgs, {
+      timeout: 4000,
+      env: ctx.env,
+    });
+    const combined = [stdout, stderr].filter(Boolean).join('\n');
+    const firstLine = combined.split(/\r?\n/).find((l) => l.trim().length > 0);
+    return {
+      version: firstLine?.trim() || path.basename(binPath),
+      binPath,
+    };
+  } catch (err) {
+    const e = err as { message?: string; stdout?: string; stderr?: string };
+    const out = [e?.stdout, e?.stderr].filter(Boolean).join('\n').trim();
+    const firstOut = out.split(/\r?\n/).find((l) => l.trim().length > 0);
+    // Some older builds exit cleanly or write version on stderr even with non-zero code on certain flags
+    return {
+      version: null,
+      binPath,
+      error: firstOut || e?.message || `Failed to run ${binPath}`,
+    };
   }
 }
 
 async function runHostCommand(
-  cmd: string,
+  name: string,
   args: string[],
-  cwd: string
-): Promise<{ code: number; lines: string[] }> {
+  cwd: string,
+  ctx: ToolchainContext,
+  timeoutMs = 120000
+): Promise<{ code: number; lines: string[]; binPath: string }> {
+  const { binPath } = resolveToolBinary(name, ctx);
+  const { command, commandArgs } = buildSpawnInvocation(binPath, args);
+
   return new Promise((resolve) => {
     const lines: string[] = [];
-    const proc = spawn(cmd, args, { cwd, shell: false });
+    let settled = false;
+    let timedOut = false;
+
+    const proc = spawn(command, commandArgs, {
+      cwd,
+      env: ctx.env,
+      shell: false,
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      lines.push(`[ERROR] Command timed out after ${Math.round(timeoutMs / 1000)}s: ${binPath} (cwd=${cwd})`);
+      try {
+        proc.kill();
+      } catch {
+        // Ignore kill error
+      }
+    }, timeoutMs);
+
     const pushLines = (chunk: Buffer) => {
       const text = chunk.toString('utf8');
       for (const l of text.split(/\r?\n/)) {
         if (l.trim().length > 0) lines.push(l);
       }
     };
+
     proc.stdout.on('data', pushLines);
     proc.stderr.on('data', pushLines);
     proc.on('error', (err) => {
-      lines.push(`[ERROR] Failed to spawn ${cmd}: ${err.message}`);
-      resolve({ code: 1, lines });
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      lines.push(`[ERROR] Failed to spawn ${binPath} (cwd=${cwd}): ${err.message}`);
+      resolve({ code: 1, lines, binPath });
     });
     proc.on('close', (code) => {
-      resolve({ code: code ?? 1, lines });
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const exitCode = timedOut ? 124 : code ?? 1;
+      if (exitCode !== 0 && lines.length === 0) {
+        lines.push(
+          `[ERROR] ${name} exited silently with code ${exitCode} (${binPath}, cwd=${cwd}). Verify DLL/shared-library PATH includes bin and lib folders.`
+        );
+      }
+      resolve({ code: exitCode, lines, binPath });
     });
   });
+}
+
+export interface FlashCommandInput {
+  mode?: 'sram' | 'flash';
+  cable?: string;
+  freqHz?: number;
+  pins?: string;
+  cableIndex?: number | null;
+  icestudioCompat?: boolean;
+  detectOnly?: boolean;
+  bitFile?: string;
+  boardsSupport: { colorlight5a75e: boolean; colorlight: boolean };
+}
+
+export function validateFlashOptionsInput(body: {
+  mode?: unknown;
+  cable?: unknown;
+  freqHz?: unknown;
+  pins?: unknown;
+  cableIndex?: unknown;
+  icestudioCompat?: unknown;
+}): {
+  valid: boolean;
+  error?: string;
+  mode: 'sram' | 'flash';
+  cable: string;
+  freqHz?: number;
+  pins?: string;
+  cableIndex?: number;
+  icestudioCompat: boolean;
+} {
+  const mode = body.mode === 'flash' ? 'flash' : 'sram';
+  const cableRaw = typeof body.cable === 'string' && body.cable.trim() ? body.cable.trim() : 'auto';
+  if (cableRaw !== 'auto' && !ALLOWED_CABLE_REGEX.test(cableRaw)) {
+    return {
+      valid: false,
+      error: `Invalid JTAG cable name '${cableRaw}'.`,
+      mode,
+      cable: 'auto',
+      icestudioCompat: false,
+    };
+  }
+
+  let freqHz: number | undefined;
+  if (body.freqHz !== undefined && body.freqHz !== null && body.freqHz !== '') {
+    const parsedFreq = Number(body.freqHz);
+    if (!Number.isFinite(parsedFreq) || parsedFreq < 1000 || parsedFreq > 30000000) {
+      return {
+        valid: false,
+        error: `Invalid JTAG frequency '${String(body.freqHz)}'. Expected integer Hz between 1000 and 30000000.`,
+        mode,
+        cable: cableRaw,
+        icestudioCompat: false,
+      };
+    }
+    freqHz = Math.round(parsedFreq);
+  }
+
+  let pins: string | undefined;
+  if (typeof body.pins === 'string' && body.pins.trim()) {
+    const trimmedPins = body.pins.trim();
+    if (!ALLOWED_PINS_REGEX.test(trimmedPins)) {
+      return {
+        valid: false,
+        error: `Invalid --pins format '${trimmedPins}'. Expected TDI:TDO:TCK:TMS (e.g. 1:2:0:3).`,
+        mode,
+        cable: cableRaw,
+        icestudioCompat: false,
+      };
+    }
+    pins = trimmedPins;
+  }
+
+  let cableIndex: number | undefined;
+  if (body.cableIndex !== undefined && body.cableIndex !== null && body.cableIndex !== '') {
+    const parsedIdx = Number(body.cableIndex);
+    if (!Number.isInteger(parsedIdx) || parsedIdx < 0 || parsedIdx > 15) {
+      return {
+        valid: false,
+        error: `Invalid cableIndex '${String(body.cableIndex)}'. Expected integer 0..15.`,
+        mode,
+        cable: cableRaw,
+        icestudioCompat: false,
+      };
+    }
+    cableIndex = parsedIdx;
+  }
+
+  return {
+    valid: true,
+    mode,
+    cable: cableRaw,
+    freqHz,
+    pins,
+    cableIndex,
+    icestudioCompat: Boolean(body.icestudioCompat),
+  };
+}
+
+export function buildColorlightFlashArgs(opts: FlashCommandInput): {
+  args: string[];
+  commandPreview: string;
+} {
+  const args: string[] = [];
+
+  if (opts.icestudioCompat) {
+    // Mirrors Icestudio / apio ColorLight-5A-75E upload profile
+    const compatCable = opts.cable && opts.cable !== 'auto' ? opts.cable : 'ft2232';
+    args.push('-c', compatCable, '--fpga-part', 'LFE5U-25F-6BG256C');
+  } else if (opts.cable && opts.cable !== 'auto') {
+    args.push('-c', opts.cable, '--fpga-part', 'LFE5U-25F-6BG256C');
+  } else if (opts.boardsSupport.colorlight5a75e) {
+    args.push('-b', 'colorlight-5a-75e');
+  } else if (opts.boardsSupport.colorlight) {
+    args.push('-b', 'colorlight');
+  } else {
+    args.push('-c', 'ft2232', '--fpga-part', 'LFE5U-25F-6BG256C');
+  }
+
+  if (opts.pins) {
+    args.push('--pins', opts.pins);
+  }
+  if (typeof opts.freqHz === 'number') {
+    args.push('--freq', String(opts.freqHz));
+  } else if (opts.detectOnly || opts.icestudioCompat) {
+    args.push('--freq', '100000');
+  }
+  if (typeof opts.cableIndex === 'number') {
+    args.push('--cable-index', String(opts.cableIndex));
+  }
+
+  if (opts.detectOnly) {
+    args.push('--detect', '--verbose-level', '2');
+  } else {
+    if (opts.mode === 'flash') {
+      args.push('-f');
+    }
+    args.push(opts.bitFile || 'design.bit');
+  }
+
+  return {
+    args,
+    commandPreview: `openFPGALoader ${args.join(' ')}`,
+  };
+}
+
+export function classifyOpenFpgaLoaderOutput(lines: string[]): {
+  status: JtagDetectResult['status'];
+  idcodes: string[];
+  hints: DiagnosticHint[];
+} {
+  const text = lines.join('\n');
+  const lower = text.toLowerCase();
+  const hints: DiagnosticHint[] = [];
+
+  const idcodeMatches = Array.from(text.matchAll(/idcode\s*[:=]?\s*(0x[0-9a-fA-F]+)/gi)).map((m) =>
+    m[1].toLowerCase()
+  );
+  const uniqueIdcodes = Array.from(new Set(idcodeMatches));
+
+  if (
+    lower.includes('unable to claim usb device') ||
+    lower.includes('device or resource busy') ||
+    lower.includes('access denied')
+  ) {
+    hints.push({
+      code: 'device_busy',
+      severity: 'error',
+      title: 'USB JTAG Device Busy / Claimed',
+      detail:
+        'Another process holds FT2232H interface 0 (e.g. Icestudio, another openFPGALoader instance, or serial monitor). Close Icestudio and replug USB before retrying.',
+    });
+  }
+
+  if (
+    lower.includes('libusb') ||
+    lower.includes('ftdibus') ||
+    lower.includes('failed to open ftdi') ||
+    lower.includes('usb_open') ||
+    lower.includes('driver')
+  ) {
+    hints.push({
+      code: 'driver_mismatch',
+      severity: 'error',
+      title: 'FT2232H USB Driver Mismatch',
+      detail:
+        'Ensure FT2232H Interface 0 is bound to libusbK or WinUSB (using Zadig, matching Icestudio drivers.js), not FTDIBUS.',
+    });
+  }
+
+  if (lower.includes('tdo is stuck at 0') || lower.includes('tdo stuck at 0')) {
+    hints.push({
+      code: 'tdo_stuck_0',
+      severity: 'error',
+      title: 'JTAG TDO Stuck at 0',
+      detail:
+        'Confirm Colorlight 5A-75E has external 5V barrel/terminal power (USB alone does not power the board), FT2232H VIO jumper is 3.3V, common GND is connected, JTAG pins (TCK=J27, TDI=J32, TDO=J30, TMS=J31) are correct, TDO has a 1k–10k pull-up to 3.3V, wires are short, and try --freq 100000.',
+    });
+  }
+
+  if (lower.includes('board') && (lower.includes('not found') || lower.includes('unknown'))) {
+    hints.push({
+      code: 'board_missing',
+      severity: 'warning',
+      title: 'Board Profile Not Present in openFPGALoader',
+      detail:
+        "This openFPGALoader build lacks 'colorlight-5a-75e'. Switch cable to ft2232 or enable Icestudio-Compatible Mode (-c ft2232 --fpga-part LFE5U-25F-6BG256C).",
+    });
+  }
+
+  const hasExpectedEcp5 = uniqueIdcodes.includes(EXPECTED_ECP5_IDCODE);
+  const hasCorruptIdcode = uniqueIdcodes.some(
+    (c) => c !== EXPECTED_ECP5_IDCODE && c !== '0x00000000' && c !== '0xffffffff'
+  );
+
+  if (hasCorruptIdcode && !hasExpectedEcp5) {
+    hints.push({
+      code: 'wrong_idcode',
+      severity: 'error',
+      title: `Unexpected JTAG IDCODE (${uniqueIdcodes.join(', ')})`,
+      detail: `Expected ${EXPECTED_ECP5_IDCODE} (Lattice LFE5U-25F). Lower JTAG clock (--freq 100000 Hz), shorten jumper wires, verify 3.3V VIO + common GND, and power-cycle the 5V supply.`,
+    });
+  } else if (
+    lower.includes('no device found') ||
+    lower.includes('found 0 device') ||
+    lower.includes('empty') ||
+    (uniqueIdcodes.length === 0 && hints.length === 0)
+  ) {
+    if (hints.length === 0) {
+      hints.push({
+        code: 'jtag_not_detected',
+        severity: 'error',
+        title: 'No JTAG Chain / ECP5 Detected',
+        detail:
+          'Verify external 5V power LED on Colorlight 5A-75E, 3.3V VIO jumper on FT2232H, shared GND, and TCK/TDI/TDO/TMS wiring (J27/J32/J30/J31).',
+      });
+    }
+  }
+
+  let status: JtagDetectResult['status'] = 'not_detected';
+  if (hasExpectedEcp5) {
+    status = 'detected_ecp5';
+    hints.unshift({
+      code: 'detected_ecp5',
+      severity: 'info',
+      title: `Lattice LFE5U-25F Detected (${EXPECTED_ECP5_IDCODE})`,
+      detail: 'JTAG chain verified healthy. Ready to flash bitstream to SRAM or SPI Flash.',
+    });
+  } else if (hints.some((h) => h.code === 'device_busy')) {
+    status = 'device_busy';
+  } else if (hints.some((h) => h.code === 'driver_mismatch')) {
+    status = 'driver_mismatch';
+  } else if (hints.some((h) => h.code === 'tdo_stuck_0')) {
+    status = 'tdo_stuck_0';
+  } else if (hasCorruptIdcode) {
+    status = 'wrong_idcode';
+  }
+
+  return { status, idcodes: uniqueIdcodes, hints };
+}
+
+async function probeBoardsAndUsb(ctx: ToolchainContext): Promise<{
+  boardsSupport: ToolchainDoctorReport['boardsSupport'];
+  scanUsbLines: string[];
+  ftdiMode: ToolchainDoctorReport['ftdiMode'];
+  loaderVersion: string | null;
+  loaderBinPath: string;
+}> {
+  const loaderProbe = await probeBinaryVersion('openFPGALoader', ['--version'], ctx);
+  if (!loaderProbe.version) {
+    return {
+      boardsSupport: { colorlight5a75e: false, colorlight: false, fallbackMode: true },
+      scanUsbLines: [],
+      ftdiMode: 'unavailable',
+      loaderVersion: null,
+      loaderBinPath: loaderProbe.binPath,
+    };
+  }
+
+  const [boardsCmd, scanCmd] = await Promise.all([
+    runHostCommand('openFPGALoader', ['--list-boards'], process.cwd(), ctx, 6000),
+    runHostCommand('openFPGALoader', ['--scan-usb'], process.cwd(), ctx, 6000),
+  ]);
+
+  const boardsText = boardsCmd.lines.join('\n').toLowerCase();
+  const colorlight5a75e = /\bcolorlight-5a-75e\b/.test(boardsText);
+  const colorlight = /\bcolorlight\b/.test(boardsText);
+
+  const scanText = scanCmd.lines.join('\n').toLowerCase();
+  let ftdiMode: ToolchainDoctorReport['ftdiMode'] = 'not-detected';
+  if (scanText.includes('ftdi') || scanText.includes('0x0403') || scanText.includes('6010') || scanText.includes('2232')) {
+    ftdiMode = scanText.includes('libusbk') || scanText.includes('winusb') || process.platform !== 'win32'
+      ? 'libusbK-ready'
+      : 'usb-detected';
+  }
+
+  return {
+    boardsSupport: {
+      colorlight5a75e,
+      colorlight,
+      fallbackMode: !colorlight5a75e && !colorlight,
+    },
+    scanUsbLines: scanCmd.lines,
+    ftdiMode,
+    loaderVersion: loaderProbe.version,
+    loaderBinPath: loaderProbe.binPath,
+  };
+}
+
+async function buildToolchainDoctorReport(): Promise<ToolchainDoctorReport> {
+  const ctx = resolveToolchainContext();
+  const [yosysProbe, nextpnrProbe, ecppackProbe, loaderProbe] = await Promise.all([
+    probeBinaryVersion('yosys', ['-V'], ctx),
+    probeBinaryVersion('nextpnr-ecp5', ['--version'], ctx),
+    probeBinaryVersion('ecppack', ['--version'], ctx),
+    probeBinaryVersion('openFPGALoader', ['--version'], ctx),
+  ]);
+
+  const usbAndBoards = loaderProbe.version
+    ? await probeBoardsAndUsb(ctx)
+    : {
+        boardsSupport: { colorlight5a75e: false, colorlight: false, fallbackMode: true },
+        scanUsbLines: [],
+        ftdiMode: 'unavailable' as const,
+        loaderVersion: null,
+        loaderBinPath: loaderProbe.binPath,
+      };
+
+  const available = Boolean(yosysProbe.version && nextpnrProbe.version && ecppackProbe.version);
+  const hints: DiagnosticHint[] = [];
+
+  if (!available) {
+    hints.push({
+      code: 'toolchain_missing',
+      severity: 'warning',
+      title: 'Host OSS CAD Suite Binaries Not Found',
+      detail: `Checked ${ctx.ossCadSuiteRoot || './tools/oss-cad-suite/bin'} and PATH. Place OSS CAD Suite in ./tools/oss-cad-suite or connect Local Bridge (ws://127.0.0.1:8765).`,
+    });
+  }
+
+  if (loaderProbe.version && usbAndBoards.ftdiMode === 'not-detected') {
+    hints.push({
+      code: 'jtag_not_detected',
+      severity: 'info',
+      title: 'No USB-JTAG Adapter Seen in --scan-usb',
+      detail:
+        'Connect your FT2232H / FTDI programmer. On Windows, bind FT2232H Interface 0 to libusbK/WinUSB with Zadig.',
+    });
+  } else if (usbAndBoards.boardsSupport.fallbackMode && loaderProbe.version) {
+    hints.push({
+      code: 'board_missing',
+      severity: 'info',
+      title: 'Generic ECP5 JTAG Fallback Active',
+      detail: "openFPGALoader will use '-c ft2232 --fpga-part LFE5U-25F-6BG256C'.",
+    });
+  }
+
+  return {
+    available,
+    ossCadSuiteRoot: ctx.ossCadSuiteRoot,
+    foundLocalSuite: ctx.foundLocalSuite,
+    resolvedPaths: {
+      yosys: yosysProbe.version ? yosysProbe.binPath : null,
+      nextpnr: nextpnrProbe.version ? nextpnrProbe.binPath : null,
+      ecppack: ecppackProbe.version ? ecppackProbe.binPath : null,
+      openFPGALoader: loaderProbe.version ? loaderProbe.binPath : null,
+    },
+    versions: {
+      ...(yosysProbe.version ? { yosys: yosysProbe.version } : {}),
+      ...(nextpnrProbe.version ? { nextpnr: nextpnrProbe.version } : {}),
+      ...(ecppackProbe.version ? { ecppack: ecppackProbe.version } : {}),
+      ...(loaderProbe.version ? { openFPGALoader: loaderProbe.version } : {}),
+    },
+    boardsSupport: usbAndBoards.boardsSupport,
+    scanUsbLines: usbAndBoards.scanUsbLines,
+    ftdiMode: usbAndBoards.ftdiMode,
+    hints,
+  };
 }
 
 export function createApp(repo: Ecp5Repository): Express {
@@ -323,51 +875,131 @@ export function createApp(repo: Ecp5Repository): Express {
   });
 
   // ---------------------------------------------------------------------------
-  // Host Toolchain Probe & Execution (if FPGA binaries are installed on host)
+  // Host Toolchain Probe, Doctor, JTAG Detect & Execution
   // ---------------------------------------------------------------------------
   app.get('/api/toolchain/status', async (_req: Request, res: Response) => {
-    const [yosys, nextpnr, ecppack, openFPGALoader] = await Promise.all([
-      probeBinaryVersion('yosys', ['-V']),
-      probeBinaryVersion('nextpnr-ecp5', ['--version']),
-      probeBinaryVersion('ecppack', ['--help']),
-      probeBinaryVersion('openFPGALoader', ['--version']),
-    ]);
-    const available = Boolean(yosys && nextpnr && ecppack);
+    const doctor = await buildToolchainDoctorReport();
     res.json({
-      available,
-      versions: {
-        ...(yosys ? { yosys } : {}),
-        ...(nextpnr ? { nextpnr } : {}),
-        ...(ecppack ? { ecppack: 'ecppack' } : {}),
-        ...(openFPGALoader ? { openFPGALoader } : {}),
-      },
+      available: doctor.available,
+      versions: doctor.versions,
+      doctor,
     });
   });
 
-  app.post('/api/toolchain/verify', async (req: Request, res: Response) => {
-    const [yosys, nextpnr, ecppack] = await Promise.all([
-      probeBinaryVersion('yosys', ['-V']),
-      probeBinaryVersion('nextpnr-ecp5', ['--version']),
-      probeBinaryVersion('ecppack', ['--help']),
-    ]);
-    if (!yosys || !nextpnr || !ecppack) {
+  app.get('/api/toolchain/doctor', async (_req: Request, res: Response) => {
+    const doctor = await buildToolchainDoctorReport();
+    res.json(doctor);
+  });
+
+  app.post('/api/toolchain/detect', async (req: Request, res: Response) => {
+    const ctx = resolveToolchainContext();
+    const loaderProbe = await probeBinaryVersion('openFPGALoader', ['--version'], ctx);
+    if (!loaderProbe.version) {
       res.status(503).json({
-        error:
-          'Host binaries (yosys, nextpnr-ecp5, ecppack) are not installed on this server. Connect the Local Bridge (ws://127.0.0.1:8765) on your workstation.',
+        success: false,
+        status: 'toolchain_missing',
+        idcodes: [],
+        expectedIdcode: EXPECTED_ECP5_IDCODE,
+        deviceCount: 0,
+        command: `${loaderProbe.binPath} --detect`,
+        logs: [
+          `[ERROR] openFPGALoader not found at '${loaderProbe.binPath}' (cwd=${process.cwd()}).`,
+        ],
+        hints: [
+          {
+            code: 'toolchain_missing',
+            severity: 'error',
+            title: 'openFPGALoader Missing on Host',
+            detail:
+              'Install OSS CAD Suite under ./tools/oss-cad-suite or connect Local Bridge on ws://127.0.0.1:8765.',
+          },
+        ],
+      } satisfies JtagDetectResult);
+      return;
+    }
+
+    const opts = validateFlashOptionsInput((req.body || {}) as Record<string, unknown>);
+    if (!opts.valid) {
+      res.status(400).json({ error: opts.error });
+      return;
+    }
+
+    const usbAndBoards = await probeBoardsAndUsb(ctx);
+    const { args, commandPreview } = buildColorlightFlashArgs({
+      cable: opts.cable,
+      freqHz: opts.freqHz ?? 100000,
+      pins: opts.pins,
+      cableIndex: opts.cableIndex,
+      icestudioCompat: opts.icestudioCompat,
+      detectOnly: true,
+      boardsSupport: usbAndBoards.boardsSupport,
+    });
+
+    const detectRes = await runHostCommand('openFPGALoader', args, process.cwd(), ctx, 12000);
+    const classified = classifyOpenFpgaLoaderOutput(detectRes.lines);
+    const success = detectRes.code === 0 && classified.status === 'detected_ecp5';
+
+    const result: JtagDetectResult = {
+      success,
+      status: classified.status,
+      idcodes: classified.idcodes,
+      expectedIdcode: EXPECTED_ECP5_IDCODE,
+      deviceCount: classified.idcodes.filter((c) => c !== '0x00000000' && c !== '0xffffffff').length,
+      command: commandPreview,
+      logs: [`[CMD] ${detectRes.binPath} ${args.join(' ')} (cwd=${process.cwd()})`, ...detectRes.lines],
+      hints: classified.hints,
+    };
+    res.json(result);
+  });
+
+  app.post('/api/toolchain/verify', async (req: Request, res: Response) => {
+    const ctx = resolveToolchainContext();
+    const [yosysProbe, nextpnrProbe, ecppackProbe] = await Promise.all([
+      probeBinaryVersion('yosys', ['-V'], ctx),
+      probeBinaryVersion('nextpnr-ecp5', ['--version'], ctx),
+      probeBinaryVersion('ecppack', ['--version'], ctx),
+    ]);
+    if (!yosysProbe.version || !nextpnrProbe.version || !ecppackProbe.version) {
+      const missingDetails = [
+        !yosysProbe.version ? `yosys (${yosysProbe.binPath}: ${yosysProbe.error || 'missing'})` : null,
+        !nextpnrProbe.version ? `nextpnr-ecp5 (${nextpnrProbe.binPath}: ${nextpnrProbe.error || 'missing'})` : null,
+        !ecppackProbe.version ? `ecppack (${ecppackProbe.binPath}: ${ecppackProbe.error || 'missing'})` : null,
+      ]
+        .filter(Boolean)
+        .join('; ');
+      res.status(503).json({
+        error: `Host binaries not ready in cwd=${process.cwd()}: ${missingDetails}. Connect Local Bridge (ws://127.0.0.1:8765) or place OSS CAD Suite in ./tools/oss-cad-suite.`,
+        hints: [
+          {
+            code: 'toolchain_missing',
+            severity: 'error',
+            title: 'Toolchain Binaries Unavailable',
+            detail: missingDetails,
+          },
+        ],
       });
       return;
     }
 
-    const { projectId, freq, pkg, speedGrade, files } = (req.body || {}) as {
+    const { projectId, freq, pkg, speedGrade, files, ephemeral } = (req.body || {}) as {
       projectId?: string;
       freq?: number;
       pkg?: string;
       speedGrade?: string;
       files?: Record<string, string>;
+      ephemeral?: boolean;
     };
 
-    if (!projectId || !files || typeof files['top.v'] !== 'string') {
+    if (!projectId || typeof projectId !== 'string' || !files || typeof files['top.v'] !== 'string') {
       res.status(400).json({ error: 'projectId and files bundle (including top.v) are required.' });
+      return;
+    }
+
+    const isEphemeral = Boolean(ephemeral);
+    if (!isEphemeral && !repo.getProjectById(projectId)) {
+      res.status(404).json({
+        error: `Project '${projectId}' was not found in SQLite. Save project first or pass ephemeral: true.`,
+      });
       return;
     }
 
@@ -394,17 +1026,20 @@ export function createApp(repo: Ecp5Repository): Express {
           .filter((f) => f.endsWith('.v'))
           .map((f) => `ip/${f}`)
       : [];
-    const targetFreq = Number(freq) || 50;
-    const safePkg = sanitizeSlug(pkg || 'CABGA256', 'CABGA256');
+    const targetFreqRaw = Number(freq);
+    const targetFreq = Number.isFinite(targetFreqRaw) && targetFreqRaw >= 1 && targetFreqRaw <= 400 ? targetFreqRaw : 50;
+    const safePkg = /^[A-Za-z0-9_-]{1,24}$/.test(pkg || '') ? String(pkg) : 'CABGA256';
     const safeSpeed = String(speedGrade || '6').replace(/[^0-9]/g, '') || '6';
 
     const yosysRes = await runHostCommand(
       'yosys',
       ['-p', `read_verilog top.v ${ipFiles.join(' ')}; synth_ecp5 -top top -json design.json`],
-      workDir
+      workDir,
+      ctx
     );
     let nextpnrLines: string[] = [];
     let ecppackLines: string[] = [];
+    let loaderReadyLines: string[] = [];
     let bitstreamBytes = 0;
     let success = yosysRes.code === 0;
 
@@ -426,7 +1061,8 @@ export function createApp(repo: Ecp5Repository): Express {
           '--freq',
           String(targetFreq),
         ],
-        workDir
+        workDir,
+        ctx
       );
       nextpnrLines = nextRes.lines;
       success = nextRes.code === 0;
@@ -436,13 +1072,25 @@ export function createApp(repo: Ecp5Repository): Express {
       const packRes = await runHostCommand(
         'ecppack',
         ['--compress', '--freq', '62.0', 'design.config', 'design.bit'],
-        workDir
+        workDir,
+        ctx
       );
-      ecppackLines = packRes.lines;
+      ecppackLines = packRes.lines.length > 0 ? packRes.lines : [`[INFO] ecppack finished (code ${packRes.code}).`];
       success = packRes.code === 0;
       const bitFile = path.join(workDir, 'design.bit');
       if (success && fs.existsSync(bitFile)) {
         bitstreamBytes = fs.statSync(bitFile).size;
+        const usbBoards = await probeBoardsAndUsb(ctx);
+        const { commandPreview } = buildColorlightFlashArgs({
+          mode: 'sram',
+          cable: 'auto',
+          freqHz: 100000,
+          boardsSupport: usbBoards.boardsSupport,
+        });
+        loaderReadyLines = [
+          `[INFO] Bitstream ready (${bitstreamBytes.toLocaleString()} bytes) at design.bit.`,
+          `[INFO] Click Flash in the toolbar or run: ${commandPreview}`,
+        ];
       }
     }
 
@@ -451,7 +1099,7 @@ export function createApp(repo: Ecp5Repository): Express {
       yosys: yosysRes.lines,
       nextpnr: nextpnrLines,
       ecppack: ecppackLines,
-      openFPGALoader: [],
+      openFPGALoader: loaderReadyLines,
     };
 
     const job: BuildJobRecord = {
@@ -471,28 +1119,58 @@ export function createApp(repo: Ecp5Repository): Express {
       logs,
       createdAt: new Date().toISOString(),
     };
-    repo.insertBuildJob(job);
+    if (!isEphemeral) {
+      repo.insertBuildJob(job);
+    }
 
-    res.json({ success, metrics: parsed, logs, job });
+    res.json({ success, metrics: parsed, logs, job: isEphemeral ? undefined : job, hints: [] });
   });
 
   app.post('/api/toolchain/flash', async (req: Request, res: Response) => {
-    const loader = await probeBinaryVersion('openFPGALoader', ['--version']);
-    if (!loader) {
+    const ctx = resolveToolchainContext();
+    const loaderProbe = await probeBinaryVersion('openFPGALoader', ['--version'], ctx);
+    if (!loaderProbe.version) {
       res.status(503).json({
-        error:
-          'openFPGALoader is not installed on this server. Connect Local Bridge (ws://127.0.0.1:8765) to flash hardware.',
+        error: `openFPGALoader not found at '${loaderProbe.binPath}' (cwd=${process.cwd()}). Connect Local Bridge (ws://127.0.0.1:8765) to flash hardware.`,
+        hints: [
+          {
+            code: 'toolchain_missing',
+            severity: 'error',
+            title: 'openFPGALoader Missing',
+            detail: `Expected binary at ${loaderProbe.binPath} or Local Bridge.`,
+          },
+        ],
       });
       return;
     }
 
-    const { projectId, mode, cable } = (req.body || {}) as {
+    const rawBody = (req.body || {}) as {
       projectId?: string;
-      mode?: 'sram' | 'flash';
-      cable?: string;
+      mode?: unknown;
+      cable?: unknown;
+      freqHz?: unknown;
+      pins?: unknown;
+      cableIndex?: unknown;
+      icestudioCompat?: unknown;
+      ephemeral?: boolean;
     };
-    if (!projectId) {
+    const { projectId, ephemeral } = rawBody;
+    if (!projectId || typeof projectId !== 'string') {
       res.status(400).json({ error: 'projectId is required.' });
+      return;
+    }
+
+    const opts = validateFlashOptionsInput(rawBody);
+    if (!opts.valid) {
+      res.status(400).json({ error: opts.error });
+      return;
+    }
+
+    const isEphemeral = Boolean(ephemeral);
+    if (!isEphemeral && !repo.getProjectById(projectId)) {
+      res.status(404).json({
+        error: `Project '${projectId}' was not found in SQLite. Save project first or pass ephemeral: true.`,
+      });
       return;
     }
 
@@ -500,17 +1178,30 @@ export function createApp(repo: Ecp5Repository): Express {
     const workDir = path.join(HOST_WORKSPACE_ROOT, safeProjId);
     const bitFile = path.join(workDir, 'design.bit');
     if (!fs.existsSync(bitFile)) {
-      res.status(400).json({ error: 'No design.bit bitstream found. Run Verify (Yosys) first.' });
+      res.status(400).json({ error: 'No design.bit bitstream found. Run Verify / Build first.' });
       return;
     }
 
-    const args = ['-b', 'colorlight-5a-75e'];
-    if (cable && cable !== 'auto') args.push('-c', sanitizeSlug(cable, 'ft232'));
-    if (mode === 'flash') args.push('-f');
-    args.push('design.bit');
+    const usbAndBoards = await probeBoardsAndUsb(ctx);
+    const { args, commandPreview } = buildColorlightFlashArgs({
+      mode: opts.mode,
+      cable: opts.cable,
+      freqHz: opts.freqHz,
+      pins: opts.pins,
+      cableIndex: opts.cableIndex,
+      icestudioCompat: opts.icestudioCompat,
+      boardsSupport: usbAndBoards.boardsSupport,
+    });
 
-    const flashRes = await runHostCommand('openFPGALoader', args, workDir);
+    const flashRes = await runHostCommand('openFPGALoader', args, workDir, ctx);
     const success = flashRes.code === 0;
+    const classified = success ? { status: 'detected_ecp5' as const, idcodes: [EXPECTED_ECP5_IDCODE], hints: [] } : classifyOpenFpgaLoaderOutput(flashRes.lines);
+    const annotatedLogs = [
+      `[CMD] ${flashRes.binPath} ${args.join(' ')} (cwd=${workDir})`,
+      ...flashRes.lines,
+      ...classified.hints.map((h) => `[HINT:${h.code}] ${h.title} — ${h.detail}`),
+    ];
+
     const job: BuildJobRecord = {
       id: `job_${Date.now()}`,
       projectId,
@@ -525,12 +1216,20 @@ export function createApp(repo: Ecp5Repository): Express {
       wnsNs: null,
       tnsNs: null,
       bitstreamBytes: fs.statSync(bitFile).size,
-      logs: { yosys: [], nextpnr: [], ecppack: [], openFPGALoader: flashRes.lines },
+      logs: { yosys: [], nextpnr: [], ecppack: [], openFPGALoader: annotatedLogs },
       createdAt: new Date().toISOString(),
     };
-    repo.insertBuildJob(job);
+    if (!isEphemeral) {
+      repo.insertBuildJob(job);
+    }
 
-    res.json({ success, logs: flashRes.lines, job });
+    res.json({
+      success,
+      command: commandPreview,
+      logs: annotatedLogs,
+      hints: classified.hints,
+      job: isEphemeral ? undefined : job,
+    });
   });
 
   return app;

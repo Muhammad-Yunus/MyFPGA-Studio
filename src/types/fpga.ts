@@ -157,6 +157,57 @@ export interface RtlDiagnostic {
   message: string;
 }
 
+export interface DiagnosticHint {
+  code: string;
+  severity: 'error' | 'warning' | 'info';
+  title: string;
+  detail: string;
+}
+
+export interface ToolchainDoctorReport {
+  available: boolean;
+  ossCadSuiteRoot: string | null;
+  foundLocalSuite: boolean;
+  resolvedPaths: {
+    yosys?: string | null;
+    nextpnr?: string | null;
+    ecppack?: string | null;
+    openFPGALoader?: string | null;
+  };
+  versions: {
+    yosys?: string;
+    nextpnr?: string;
+    ecppack?: string;
+    openFPGALoader?: string;
+  };
+  boardsSupport: {
+    colorlight5a75e: boolean;
+    colorlight: boolean;
+    fallbackMode: boolean;
+  };
+  scanUsbLines: string[];
+  ftdiMode: 'libusbK-ready' | 'usb-detected' | 'not-detected' | 'unavailable';
+  hints: DiagnosticHint[];
+}
+
+export interface JtagDetectResult {
+  success: boolean;
+  status:
+    | 'detected_ecp5'
+    | 'wrong_idcode'
+    | 'tdo_stuck_0'
+    | 'device_busy'
+    | 'driver_mismatch'
+    | 'not_detected'
+    | 'toolchain_missing';
+  idcodes: string[];
+  expectedIdcode: string;
+  deviceCount: number;
+  command: string;
+  logs: string[];
+  hints: DiagnosticHint[];
+}
+
 export interface BuildReport {
   status: 'idle' | 'running' | 'success' | 'error';
   runner?: 'preflight' | 'local-bridge' | 'host-toolchain';
@@ -174,6 +225,7 @@ export interface BuildReport {
   bitstreamBytes: number;
   criticalPaths: TimingPath[];
   diagnostics?: RtlDiagnostic[];
+  hardwareHints?: DiagnosticHint[];
   logs: {
     yosys: string[];
     nextpnr: string[];
@@ -229,12 +281,17 @@ export interface BridgeState {
     ecppack?: string;
     openFPGALoader?: string;
   };
+  doctor?: ToolchainDoctorReport;
   lastError?: string;
 }
 
 export interface FlashOptions {
   mode: 'sram' | 'flash';
   cable: string;
+  freqHz?: number;
+  pins?: string;
+  cableIndex?: number | null;
+  icestudioCompat?: boolean;
 }
 
 export interface IceBlock {

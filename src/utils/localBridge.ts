@@ -13,13 +13,39 @@ const os = require('os');
 const WORKSPACE_ROOT = path.join(os.tmpdir(), 'ecp5-studio-workspaces');
 fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
 
+function buildEnv() {
+  const env = { ...process.env };
+  const localSuite = process.env.OSS_CAD_SUITE_ROOT || path.resolve(process.cwd(), 'tools', 'oss-cad-suite');
+  const binDir = path.join(localSuite, 'bin');
+  const libDir = path.join(localSuite, 'lib');
+  if (fs.existsSync(binDir)) {
+    const merged = [binDir, fs.existsSync(libDir) ? libDir : null, env.PATH || env.Path || ''].filter(Boolean).join(path.delimiter);
+    env.PATH = merged;
+    if (process.platform === 'win32') env.Path = merged;
+    env.YOSYSHQ_ROOT = env.YOSYSHQ_ROOT || localSuite;
+  }
+  return { env, binDir: fs.existsSync(binDir) ? binDir : null };
+}
+
+function resolveBin(name, binDir) {
+  if (binDir) {
+    const exts = process.platform === 'win32' ? [name + '.exe', name + '.cmd', name + '.bat', name] : [name];
+    for (const f of exts) {
+      const p = path.join(binDir, f);
+      if (fs.existsSync(p)) return p;
+    }
+  }
+  return name;
+}
+
 function probeTool(bin, args) {
+  const { env, binDir } = buildEnv();
+  const cmd = resolveBin(bin, binDir);
   try {
-    const out = execFileSync(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-    return (out || '').split(/\\r?\\n/).find((l) => l.trim()) || bin;
+    const out = execFileSync(cmd, args, { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
+    return (out || '').split(/\\r?\\n/).find((l) => l.trim()) || cmd;
   } catch (err) {
-    const fallback = (err && (err.stdout || err.stderr) ? String(err.stdout || err.stderr) : '').split(/\\r?\\n/)[0];
-    return fallback ? fallback.trim() : null;
+    return null;
   }
 }
 
@@ -37,9 +63,14 @@ function resolveSafePath(baseDir, relPath) {
   return target;
 }
 
-function runStep(ws, stage, cmd, args, cwd) {
+function runStep(ws, stage, bin, args, cwd) {
+  const { env, binDir } = buildEnv();
+  const resolved = resolveBin(bin, binDir);
+  const useCmd = process.platform === 'win32' && /\\.(cmd|bat)$/i.test(resolved);
+  const cmd = useCmd ? 'cmd.exe' : resolved;
+  const cmdArgs = useCmd ? ['/d', '/s', '/c', resolved, ...args] : args;
   return new Promise((resolve, reject) => {
-    const proc = spawn(cmd, args, { cwd, shell: false });
+    const proc = spawn(cmd, cmdArgs, { cwd, env, shell: false });
     const emit = (chunk) => {
       for (const line of chunk.toString('utf8').split(/\\r?\\n/)) {
         if (line.trim()) ws.send(JSON.stringify({ type: 'log', stage, line }));
@@ -47,9 +78,39 @@ function runStep(ws, stage, cmd, args, cwd) {
     };
     proc.stdout.on('data', emit);
     proc.stderr.on('data', emit);
-    proc.on('error', (err) => reject(new Error(cmd + ' spawn error: ' + err.message)));
-    proc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(cmd + ' exited with code ' + code))));
+    proc.on('error', (err) => reject(new Error(resolved + ' (cwd=' + cwd + ') spawn error: ' + err.message)));
+    proc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(resolved + ' exited with code ' + code))));
   });
+}
+
+function buildFlashArgs(msg, detectOnly) {
+  const args = [];
+  const hasCable = msg.cable && msg.cable !== 'auto';
+  if (msg.icestudioCompat) {
+    args.push('-c', hasCable ? sanitizeId(msg.cable) : 'ft2232', '--fpga-part', 'LFE5U-25F-6BG256C');
+  } else if (hasCable) {
+    args.push('-c', sanitizeId(msg.cable), '--fpga-part', 'LFE5U-25F-6BG256C');
+  } else {
+    args.push('-b', 'colorlight-5a-75e');
+  }
+  if (typeof msg.pins === 'string' && /^\\d{1,2}:\\d{1,2}:\\d{1,2}:\\d{1,2}$/.test(msg.pins.trim())) {
+    args.push('--pins', msg.pins.trim());
+  }
+  if (Number.isFinite(Number(msg.freqHz)) && Number(msg.freqHz) >= 1000) {
+    args.push('--freq', String(Math.round(Number(msg.freqHz))));
+  } else if (detectOnly || msg.icestudioCompat) {
+    args.push('--freq', '100000');
+  }
+  if (Number.isInteger(Number(msg.cableIndex)) && Number(msg.cableIndex) >= 0) {
+    args.push('--cable-index', String(Number(msg.cableIndex)));
+  }
+  if (detectOnly) {
+    args.push('--detect', '--verbose-level', '2');
+  } else {
+    if (msg.mode === 'flash') args.push('-f');
+    args.push('design.bit');
+  }
+  return args;
 }
 
 async function runVerify(ws, workDir, msg) {
@@ -84,7 +145,7 @@ wss.on('connection', (ws) => {
     type: 'hello',
     yosys: probeTool('yosys', ['-V']) || 'not found',
     nextpnr: probeTool('nextpnr-ecp5', ['--version']) || 'not found',
-    ecppack: probeTool('ecppack', ['--help']) ? 'ecppack' : 'not found',
+    ecppack: probeTool('ecppack', ['--version']) || 'not found',
     openFPGALoader: probeTool('openFPGALoader', ['--version']) || 'not found',
   }));
 
@@ -101,6 +162,10 @@ wss.on('connection', (ws) => {
       if (msg.action === 'verify') {
         const bitstreamBytes = await runVerify(ws, workDir, msg);
         ws.send(JSON.stringify({ type: 'done', action: 'verify', success: true, bitstreamBytes }));
+      } else if (msg.action === 'detect') {
+        const args = buildFlashArgs(msg, true);
+        await runStep(ws, 'openFPGALoader', 'openFPGALoader', args, workDir);
+        ws.send(JSON.stringify({ type: 'done', action: 'detect', success: true }));
       } else if (msg.action === 'flash') {
         const bitPath = path.join(workDir, 'design.bit');
         if (!fs.existsSync(bitPath)) {
@@ -110,10 +175,7 @@ wss.on('connection', (ws) => {
             throw new Error('design.bit not found. Run Verify (Yosys) first.');
           }
         }
-        const args = ['-b', 'colorlight-5a-75e'];
-        if (msg.cable && msg.cable !== 'auto') args.push('-c', sanitizeId(msg.cable));
-        if (msg.mode === 'flash') args.push('-f');
-        args.push('design.bit');
+        const args = buildFlashArgs(msg, false);
         await runStep(ws, 'openFPGALoader', 'openFPGALoader', args, workDir);
         const bitstreamBytes = fs.existsSync(bitPath) ? fs.statSync(bitPath).size : 0;
         ws.send(JSON.stringify({ type: 'done', action: 'flash', success: true, bitstreamBytes }));
@@ -136,9 +198,22 @@ import websockets
 WORKSPACE_ROOT = os.path.join(tempfile.gettempdir(), "ecp5-studio-workspaces")
 os.makedirs(WORKSPACE_ROOT, exist_ok=True)
 
+def build_env():
+    env = os.environ.copy()
+    suite = env.get("OSS_CAD_SUITE_ROOT") or os.path.abspath(os.path.join(os.getcwd(), "tools", "oss-cad-suite"))
+    bin_dir = os.path.join(suite, "bin")
+    lib_dir = os.path.join(suite, "lib")
+    if os.path.isdir(bin_dir):
+        parts = [bin_dir] + ([lib_dir] if os.path.isdir(lib_dir) else []) + [env.get("PATH", "")]
+        env["PATH"] = os.pathsep.join([p for p in parts if p])
+        env.setdefault("YOSYSHQ_ROOT", suite)
+    return env
+
 def probe_tool(cmd):
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=4, env=build_env())
+        if res.returncode != 0:
+            return "not found"
         out = (res.stdout or res.stderr or "").splitlines()
         return out[0].strip() if out else cmd[0]
     except Exception:
@@ -157,12 +232,40 @@ def safe_join(base_dir, rel_path):
     return target
 
 async def run_step(ws, stage, cmd, cwd):
-    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=build_env())
     for line in (proc.stdout + proc.stderr).splitlines():
         if line.strip():
             await ws.send(json.dumps({"type": "log", "stage": stage, "line": line}))
     if proc.returncode != 0:
         raise RuntimeError(f"{cmd[0]} exited with code {proc.returncode}")
+
+def build_flash_args(msg, detect_only=False):
+    args = ["openFPGALoader"]
+    cable = msg.get("cable")
+    has_cable = cable and cable != "auto"
+    if msg.get("icestudioCompat"):
+        args.extend(["-c", sanitize_id(cable) if has_cable else "ft2232", "--fpga-part", "LFE5U-25F-6BG256C"])
+    elif has_cable:
+        args.extend(["-c", sanitize_id(cable), "--fpga-part", "LFE5U-25F-6BG256C"])
+    else:
+        args.extend(["-b", "colorlight-5a-75e"])
+    pins = str(msg.get("pins") or "").strip()
+    if re.match(r"^\\d{1,2}:\\d{1,2}:\\d{1,2}:\\d{1,2}$", pins):
+        args.extend(["--pins", pins])
+    freq_hz = msg.get("freqHz")
+    if freq_hz is not None and str(freq_hz).isdigit():
+        args.extend(["--freq", str(freq_hz)])
+    elif detect_only or msg.get("icestudioCompat"):
+        args.extend(["--freq", "100000"])
+    if msg.get("cableIndex") is not None and str(msg.get("cableIndex")).isdigit():
+        args.extend(["--cable-index", str(msg.get("cableIndex"))])
+    if detect_only:
+        args.extend(["--detect", "--verbose-level", "2"])
+    else:
+        if msg.get("mode") == "flash":
+            args.append("-f")
+        args.append("design.bit")
+    return args
 
 async def run_verify(ws, cwd, msg):
     ip_dir = os.path.join(cwd, "ip")
@@ -188,6 +291,7 @@ async def handle(ws):
         "type": "hello",
         "yosys": probe_tool(["yosys", "-V"]),
         "nextpnr": probe_tool(["nextpnr-ecp5", "--version"]),
+        "ecppack": probe_tool(["ecppack", "--version"]),
         "openFPGALoader": probe_tool(["openFPGALoader", "--version"]),
     }))
     async for raw in ws:
@@ -199,6 +303,9 @@ async def handle(ws):
             if action == "verify":
                 bit_bytes = await run_verify(ws, cwd, msg)
                 await ws.send(json.dumps({"type": "done", "action": "verify", "success": True, "bitstreamBytes": bit_bytes}))
+            elif action == "detect":
+                await run_step(ws, "openFPGALoader", build_flash_args(msg, True), cwd)
+                await ws.send(json.dumps({"type": "done", "action": "detect", "success": True}))
             elif action == "flash":
                 bit_path = os.path.join(cwd, "design.bit")
                 if not os.path.exists(bit_path):
@@ -206,13 +313,7 @@ async def handle(ws):
                         await run_verify(ws, cwd, msg)
                     else:
                         raise RuntimeError("design.bit not found. Run Verify first.")
-                args = ["openFPGALoader", "-b", "colorlight-5a-75e"]
-                if msg.get("cable") and msg.get("cable") != "auto":
-                    args.extend(["-c", sanitize_id(msg.get("cable"))])
-                if msg.get("mode") == "flash":
-                    args.append("-f")
-                args.append("design.bit")
-                await run_step(ws, "openFPGALoader", args, cwd)
+                await run_step(ws, "openFPGALoader", build_flash_args(msg, False), cwd)
                 bit_bytes = os.path.getsize(bit_path) if os.path.exists(bit_path) else 0
                 await ws.send(json.dumps({"type": "done", "action": "flash", "success": True, "bitstreamBytes": bit_bytes}))
         except Exception as exc:
@@ -227,7 +328,7 @@ asyncio.run(main())
 `;
 
 export interface BridgeDonePayload {
-  action: 'verify' | 'flash';
+  action: 'verify' | 'flash' | 'detect';
   success: boolean;
   bitstreamBytes?: number;
   error?: string;

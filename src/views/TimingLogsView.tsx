@@ -1,18 +1,22 @@
 import React, { useState } from 'react';
 import { AlertTriangle, CheckCircle2, Clock, Download, Info, ShieldAlert } from 'lucide-react';
-import { BuildJobRecord, FpgaProject } from '../types/fpga';
+import { BuildJobRecord, BridgeState, FpgaProject } from '../types/fpga';
 import { downloadTextFile } from '../utils/codeGenerators';
 
 interface TimingLogsViewProps {
   project: FpgaProject;
   buildJobs?: BuildJobRecord[];
+  bridge?: BridgeState;
 }
 
 type LogTab = 'yosys' | 'nextpnr' | 'ecppack' | 'openFPGALoader';
 
-export const TimingLogsView: React.FC<TimingLogsViewProps> = ({ project, buildJobs = [] }) => {
+export const TimingLogsView: React.FC<TimingLogsViewProps> = ({ project, buildJobs = [], bridge }) => {
   const [logTab, setLogTab] = useState<LogTab>('yosys');
   const rep = project.buildReport;
+  const hardwareHints = rep.hardwareHints?.length
+    ? rep.hardwareHints
+    : (bridge?.doctor?.hints || []).filter((h) => h.severity !== 'info');
 
   const isHardwareBuild = rep.runner === 'local-bridge' || rep.runner === 'host-toolchain';
   const isPreflight = rep.runner === 'preflight';
@@ -121,6 +125,41 @@ export const TimingLogsView: React.FC<TimingLogsViewProps> = ({ project, buildJo
           </div>
         </div>
       </div>
+
+      {/* Hardware / Toolchain Actionable Status Banner */}
+      {hardwareHints.length > 0 && (
+        <div className="max-w-[1440px] mx-auto space-y-2">
+          {hardwareHints.map((hint, idx) => (
+            <div
+              key={`${hint.code}-${idx}`}
+              className={`rounded-lg border px-4 py-3 text-xs flex items-start gap-2.5 ${
+                hint.severity === 'error'
+                  ? 'border-rose-200 bg-rose-50 text-rose-900'
+                  : hint.severity === 'warning'
+                  ? 'border-amber-200 bg-amber-50 text-amber-900'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              }`}
+            >
+              {hint.severity === 'info' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    hint.severity === 'error' ? 'text-rose-600' : 'text-amber-600'
+                  }`}
+                />
+              )}
+              <div>
+                <div className="font-semibold">
+                  {hint.title}{' '}
+                  <span className="font-mono text-[10.5px] opacity-75">[{hint.code}]</span>
+                </div>
+                <div className="mt-0.5 leading-relaxed">{hint.detail}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Static Pre-Flight Diagnostics Panel */}
       {diagnostics.length > 0 && (
@@ -345,7 +384,9 @@ export const TimingLogsView: React.FC<TimingLogsViewProps> = ({ project, buildJo
           <pre className="flex-1 rounded-md border border-[#E2E8F0] bg-[#0F172A] p-3.5 font-mono text-[11.5px] text-slate-200 min-h-[300px] max-h-[460px] overflow-y-auto leading-relaxed whitespace-pre-wrap">
             {activeLogLines.length > 0
               ? activeLogLines.join('\n')
-              : `[INFO] No ${logTab} output yet. Click 'Verify (Yosys)' in the toolbar.`}
+              : logTab === 'openFPGALoader'
+              ? "[INFO] No openFPGALoader output yet. Run Build (Yosys/P&R) then click 'Flash' (or run JTAG Detect inside Toolchain Bridge)."
+              : `[INFO] No ${logTab} output yet. Click 'Verify (Pre-Flight)' or 'Build (Yosys/P&R)' in the toolbar.`}
           </pre>
         </div>
       </div>

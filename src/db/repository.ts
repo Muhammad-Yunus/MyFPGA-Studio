@@ -292,6 +292,15 @@ export function createRepository(handle: DatabaseHandle) {
   }
 
   function insertBuildJob(job: BuildJobRecord): BuildJobRecord {
+    const projectExists = db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(eq(projects.id, job.projectId))
+      .get();
+    if (!projectExists) {
+      throw new Error(`Project '${job.projectId}' does not exist in workspace database.`);
+    }
+
     db.insert(buildJobs)
       .values({
         id: job.id,

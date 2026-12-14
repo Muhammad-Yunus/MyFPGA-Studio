@@ -163,8 +163,8 @@ Compact multi-project workspace backed by SQLite + Drizzle ORM with `.ice` schem
 ### 1. Prerequisites
 - **Node.js `20+`** and `npm`
 - *(Optional, for real bitstream compilation & hardware flashing)*:
-  - `yosys`, `nextpnr-ecp5`, `ecppack` ([OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build/releases))
-  - `openFPGALoader`
+  - `yosys`, `nextpnr-ecp5`, `ecppack`, `openFPGALoader` ([OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build/releases))
+  - Either place the extracted OSS CAD Suite directory at `./tools/oss-cad-suite` (auto-detected by `server.ts`, gitignored via `/tools/`) or set `OSS_CAD_SUITE_ROOT` in `.env` (or add `bin/` to system `PATH`).
 
 ### 2. Install Dependencies & Configure Environment
 ```bash
@@ -179,6 +179,7 @@ Default `.env` variables:
 ```env
 PORT=3000
 DATABASE_PATH="./data/ecp5_studio.db"
+OSS_CAD_SUITE_ROOT=""
 ```
 
 ### 3. Run in Development Mode
@@ -186,6 +187,8 @@ DATABASE_PATH="./data/ecp5_studio.db"
 npm run dev
 ```
 Open `http://localhost:3000` in your browser. The SQLite database initializes and seeds reference ECP5 projects automatically on first boot.
+- Check host binary paths, board support, and FTDI USB scan via `GET /api/toolchain/doctor` or the **Toolchain Bridge** modal.
+- Test JTAG chain health before flashing via **Run JTAG Detect** (`POST /api/toolchain/detect`, expecting `0x41111043` for `LFE5U-25F`).
 
 ### 4. Run Automated Tests & Typechecks
 ```bash
@@ -205,6 +208,12 @@ node bridge.js
 pip install websockets
 python3 bridge.py
 ```
+
+### 6. Colorlight 5A-75E JTAG Pre-Flash Checklist
+- Power the Colorlight 5A-75E from an external **5V supply** (USB-JTAG alone does not power the FPGA).
+- Set FT2232H **VIO jumper to 3.3V** and connect a common **GND**.
+- Wire `TCK` (`J27`), `TDI` (`J32`), `TDO` (`J30`), and `TMS` (`J31`) with short leads (add a 1k–10k pull-up on `TDO` to `3.3V` if `TDO is stuck at 0` occurs).
+- Close Icestudio or other apps holding USB interface 0 (ensure `libusbK` / `WinUSB` driver is bound on Interface 0 on Windows).
 
 ---
 

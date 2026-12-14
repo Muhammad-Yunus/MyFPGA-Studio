@@ -112,13 +112,23 @@ export function verifyProjectPreflight(
         ? parseVerilogModule(tgtNode.customVerilog || tgtDef.verilogModule)
         : null;
 
+    const filterActivePorts = (ports: typeof srcDef extends undefined ? never : NonNullable<typeof srcDef>['ports'], parsed: typeof srcParsed) => {
+      if (!parsed || parsed.ports.length === 0) {
+        return ports.filter((p) => !parsed?.parameters.some((prm) => prm.name === p.id));
+      }
+      const validIds = new Set(parsed.ports.map((p) => p.id));
+      const paramIds = new Set(parsed.parameters.map((p) => p.name));
+      const filtered = ports.filter((p) => validIds.has(p.id) && !paramIds.has(p.id));
+      return filtered.length > 0 ? filtered : parsed.ports;
+    };
+
     const srcPorts = srcNode.portsOverride?.length
-      ? srcNode.portsOverride
+      ? filterActivePorts(srcNode.portsOverride, srcParsed)
       : srcParsed?.ports.length
       ? srcParsed.ports
       : srcDef?.ports || [];
     const tgtPorts = tgtNode.portsOverride?.length
-      ? tgtNode.portsOverride
+      ? filterActivePorts(tgtNode.portsOverride, tgtParsed)
       : tgtParsed?.ports.length
       ? tgtParsed.ports
       : tgtDef?.ports || [];

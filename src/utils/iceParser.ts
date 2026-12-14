@@ -11,7 +11,13 @@ import {
   IpPort,
   PinAssignment,
 } from '../types/fpga';
-import { parseVerilogModule, rewriteVerilogModuleName, sanitizeVerilogIdentifier } from './verilogParser';
+import {
+  parseVerilogModule,
+  rewriteVerilogModuleName,
+  sanitizeVerilogIdentifier,
+  sanitizeVerilogModuleSource,
+  sanitizeVerilogZeroWidthLiterals,
+} from './verilogParser';
 
 export interface ParsedIcePinInfo {
   id: string;
@@ -353,11 +359,11 @@ function wrapIceCodeAsVerilogModule(
   paramNames: Array<{ name: string; defaultVal: string }>
 ): string {
   const cleanName = sanitizeVerilogIdentifier(modName, 'ice_mod');
-  const trimmed = (rawBody || '').trim();
+  const trimmed = sanitizeVerilogZeroWidthLiterals((rawBody || '').trim());
 
   // If the author already wrote a complete module ... endmodule in basic.code, rewrite its name cleanly
   if (/^\s*module\s+[a-zA-Z_]/m.test(trimmed) && /\bendmodule\b/.test(trimmed)) {
-    return rewriteVerilogModuleName(trimmed, cleanName);
+    return sanitizeVerilogModuleSource(rewriteVerilogModuleName(trimmed, cleanName), 'ice_mod');
   }
 
   const allPorts = [

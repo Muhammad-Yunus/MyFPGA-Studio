@@ -1859,13 +1859,17 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                         })}
                       </div>
 
-                      {/* Center Symbol */}
-                      <div className="self-center flex items-center justify-center px-1 opacity-90 pointer-events-none shrink-0">
-                        <HardwareSymbol
-                          symbolKey={node.symbolKeyOverride || def.symbolKey}
-                          stroke={palette.text}
-                          className="w-8 h-8"
-                        />
+                      {/* Center Symbol (Proportional Emblem) */}
+                      <div className="self-center flex items-center justify-center px-1 pointer-events-none shrink-0">
+                        <div
+                          className="flex items-center justify-center rounded-xl border border-current/15 bg-black/8 p-1.5"
+                        >
+                          <HardwareSymbol
+                            symbolKey={node.symbolKeyOverride || def.symbolKey}
+                            stroke={palette.text}
+                            className={nodeH >= 156 ? 'w-14 h-14' : 'w-11 h-11'}
+                          />
+                        </div>
                       </div>
 
                       {/* Right Output Ports (Vivado Hollow Circle / Expandable Blue [+] Bus) */}
@@ -2500,12 +2504,12 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                         borderColor: palette.border,
                       }}
                       title={`${block.title} — ${block.subtitle}`}
-                      className="h-[72px] rounded-md border shadow-xs cursor-grab active:cursor-grabbing flex flex-col items-center justify-center px-2 py-1.5 text-center hover:brightness-105 transition-all"
+                      className="h-[78px] rounded-md border shadow-xs cursor-grab active:cursor-grabbing flex flex-col items-center justify-center px-2 py-1.5 text-center hover:brightness-105 transition-all"
                     >
                       <HardwareSymbol
                         symbolKey={block.symbolKey}
                         stroke={palette.text}
-                        className="w-6 h-6 mb-1 shrink-0"
+                        className="w-8 h-8 mb-1 shrink-0"
                       />
                       <span className="text-[10.5px] font-medium leading-tight truncate w-full">
                         {block.title}

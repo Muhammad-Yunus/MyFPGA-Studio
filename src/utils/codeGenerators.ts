@@ -3,7 +3,13 @@ import { COLORLIGHT_BOARDS } from '../data/boards';
 import { getIpBlock } from '../data/ipCatalog';
 import { CanvasNode, FpgaProject, IceProjectJson, IpBlockDefinition, PinAssignment } from '../types/fpga';
 import { parsePortSliceId, resolvePortWithSlice } from './portSlice';
-import { parseVerilogModule, rewriteVerilogModuleName, sanitizeVerilogIdentifier } from './verilogParser';
+import {
+  parseVerilogModule,
+  rewriteVerilogModuleName,
+  sanitizeVerilogIdentifier,
+  sanitizeVerilogModuleSource,
+  sanitizeVerilogZeroWidthLiterals,
+} from './verilogParser';
 
 export const CONNECTOR_BLOCK_IDS = new Set([
   'board_colorlight_5a75e',
@@ -222,9 +228,9 @@ export function resolveNodeModules(
     if (CONNECTOR_BLOCK_IDS.has(node.blockId)) continue;
     const def = getIpBlock(node.blockId, customBlocks);
     if (!def) continue;
-    const raw = node.customVerilog || def.verilogModule;
+    const raw = sanitizeVerilogModuleSource(node.customVerilog || def.verilogModule, 'ip');
     const parsed = parseVerilogModule(raw);
-    const modName = parsed.moduleName || sanitizeVerilogIdentifier(def.id, 'ip');
+    const modName = sanitizeVerilogIdentifier(parsed.moduleName || def.id, 'ip');
     baseModuleCount.set(modName, (baseModuleCount.get(modName) || 0) + 1);
   }
 
@@ -234,21 +240,23 @@ export function resolveNodeModules(
     const def = getIpBlock(node.blockId, customBlocks);
     if (!def) continue;
 
-    const raw = node.customVerilog || def.verilogModule;
+    const raw = sanitizeVerilogModuleSource(node.customVerilog || def.verilogModule, 'ip');
     const parsed = parseVerilogModule(raw);
-    const baseModName = parsed.moduleName || sanitizeVerilogIdentifier(def.id, 'ip');
+    const rawModName = parsed.moduleName || def.id;
+    const baseModName = sanitizeVerilogIdentifier(rawModName, 'ip');
     const isCustomized = Boolean(node.customVerilog && node.customVerilog.trim() !== def.verilogModule.trim());
     const hasSiblings = (baseModuleCount.get(baseModName) || 0) > 1;
 
     let finalModName = baseModName;
-    let finalCode = raw;
+    let finalCode = baseModName !== rawModName ? rewriteVerilogModuleName(raw, finalModName) : raw;
 
     // Avoid duplicate module name collision if customized instance coexists with other instances
     const existingCode = emittedNameTracker.get(finalModName);
-    if ((isCustomized && hasSiblings) || (existingCode !== undefined && existingCode !== raw)) {
+    if ((isCustomized && hasSiblings) || (existingCode !== undefined && existingCode !== finalCode)) {
       finalModName = sanitizeVerilogIdentifier(`${baseModName}_${node.instanceName}`, 'ip');
-      finalCode = rewriteVerilogModuleName(raw, finalModName);
+      finalCode = rewriteVerilogModuleName(finalCode, finalModName);
     }
+    finalCode = sanitizeVerilogZeroWidthLiterals(finalCode);
     emittedNameTracker.set(finalModName, finalCode);
 
     const declaredParams = new Set(parsed.parameters.map((p) => p.name));
@@ -456,11 +464,21 @@ export function generateTopVerilog(
     if (!modUnit) continue;
 
     const parsed = parseVerilogModule(modUnit.verilogCode);
-    const activePorts = node.portsOverride?.length
+    const validParsedPortIds = new Set(parsed.ports.map((p) => p.id));
+    const rawCandidatePorts = node.portsOverride?.length
       ? node.portsOverride
       : parsed.ports.length > 0
       ? parsed.ports
       : def.ports;
+    const seenInstPorts = new Set<string>();
+    const filteredPorts = rawCandidatePorts.filter((p) => {
+      if (modUnit.declaredParams.has(p.id)) return false;
+      if (parsed.ports.length > 0 && !validParsedPortIds.has(p.id)) return false;
+      if (seenInstPorts.has(p.id)) return false;
+      seenInstPorts.add(p.id);
+      return true;
+    });
+    const activePorts = filteredPorts.length > 0 ? filteredPorts : parsed.ports;
 
     const mergedParamObj: Record<string, string | number | boolean> = { ...(node.parameterValues || {}) };
     for (const paramName of modUnit.declaredParams) {

@@ -19,10 +19,13 @@ import { COLORLIGHT_BOARDS } from './data/boards';
 import {
   BridgeState,
   BuildJobRecord,
+  DiagnosticHint,
   FlashOptions,
   FpgaProject,
   IpBlockDefinition,
+  JtagDetectResult,
   NavView,
+  ToolchainDoctorReport,
 } from './types/fpga';
 import {
   buildProjectSourceBundle,
@@ -76,11 +79,28 @@ export default function App() {
   const [flashOptions, setFlashOptions] = useState<FlashOptions>(() => {
     try {
       const saved = localStorage.getItem('ecp5_flash_opts_v1');
-      if (saved) return JSON.parse(saved) as FlashOptions;
+      if (saved) {
+        return {
+          mode: 'sram',
+          cable: 'auto',
+          freqHz: 100000,
+          pins: '',
+          cableIndex: null,
+          icestudioCompat: false,
+          ...(JSON.parse(saved) as Partial<FlashOptions>),
+        };
+      }
     } catch {
       // Ignore
     }
-    return { mode: 'sram', cable: 'auto' };
+    return {
+      mode: 'sram',
+      cable: 'auto',
+      freqHz: 100000,
+      pins: '',
+      cableIndex: null,
+      icestudioCompat: false,
+    };
   });
 
   const [bridge, setBridge] = useState<BridgeState>({
@@ -89,6 +109,8 @@ export default function App() {
     url: 'ws://127.0.0.1:8765',
     hostToolchainAvailable: false,
   });
+  const [detecting, setDetecting] = useState(false);
+  const [detectResult, setDetectResult] = useState<JtagDetectResult | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const bridgeLogsBufferRef = useRef<{
@@ -167,11 +189,13 @@ export default function App() {
           const toolData = (await toolRes.json()) as {
             available?: boolean;
             versions?: Record<string, string>;
+            doctor?: ToolchainDoctorReport;
           };
           setBridge((b) => ({
             ...b,
             hostToolchainAvailable: Boolean(toolData.available),
-            toolchainVersions: toolData.available ? toolData.versions : b.toolchainVersions,
+            toolchainVersions: toolData.available || toolData.versions ? toolData.versions : b.toolchainVersions,
+            doctor: toolData.doctor || b.doctor,
           }));
         }
       } catch {
@@ -289,6 +313,25 @@ export default function App() {
       };
 
       setVerifying(false);
+
+      if (payload.action === 'detect') {
+        setDetecting(false);
+        const detLogs = logs.openFPGALoader;
+        setDetectResult({
+          success: payload.success,
+          status: payload.success ? 'detected_ecp5' : 'not_detected',
+          idcodes: [],
+          expectedIdcode: '0x41111043',
+          deviceCount: payload.success ? 1 : 0,
+          command: 'openFPGALoader --detect (Local Bridge)',
+          logs: detLogs,
+          hints: payload.error
+            ? [{ code: 'jtag_not_detected', severity: 'error', title: 'Local Bridge JTAG Detect Failed', detail: payload.error }]
+            : [],
+        });
+        pendingBridgeContextRef.current = null;
+        return;
+      }
 
       if (payload.action === 'verify') {
         const metrics = parseToolchainLogs(
@@ -432,6 +475,107 @@ export default function App() {
     setConsoleMsg('Local Bridge disconnected. Browser Pre-Flight mode active.');
   };
 
+  const ensureProjectPersisted = useCallback(async (proj: FpgaProject) => {
+    try {
+      await fetch(`/api/projects/${encodeURIComponent(proj.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(proj),
+      });
+      lastSavedSigRef.current = JSON.stringify(proj);
+    } catch {
+      // Non-fatal fallback
+    }
+  }, []);
+
+  const handleRefreshDoctor = useCallback(async () => {
+    try {
+      const res = await fetch('/api/toolchain/doctor');
+      if (res.ok) {
+        const doctor = (await res.json()) as ToolchainDoctorReport;
+        setBridge((b) => ({
+          ...b,
+          hostToolchainAvailable: doctor.available,
+          toolchainVersions: doctor.versions,
+          doctor,
+        }));
+      }
+    } catch {
+      // Ignore network error
+    }
+  }, []);
+
+  const handleRunDetect = useCallback(async () => {
+    setDetecting(true);
+    setDetectResult(null);
+
+    if (bridge.connected && wsRef.current?.readyState === WebSocket.OPEN) {
+      bridgeLogsBufferRef.current.openFPGALoader = [];
+      wsRef.current.send(
+        JSON.stringify({
+          action: 'detect',
+          projectId: activeProject.id,
+          cable: flashOptions.cable,
+          freqHz: flashOptions.freqHz ?? 100000,
+          pins: flashOptions.pins?.trim() || undefined,
+          cableIndex: flashOptions.cableIndex ?? undefined,
+          icestudioCompat: Boolean(flashOptions.icestudioCompat),
+        })
+      );
+      return;
+    }
+
+    try {
+      const res = await fetch('/api/toolchain/detect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cable: flashOptions.cable,
+          freqHz: flashOptions.freqHz ?? 100000,
+          pins: flashOptions.pins?.trim() || undefined,
+          cableIndex: flashOptions.cableIndex ?? undefined,
+          icestudioCompat: Boolean(flashOptions.icestudioCompat),
+        }),
+      });
+      const data = (await res.json()) as JtagDetectResult & { error?: string };
+      if (!res.ok && data.error && !data.status) {
+        setDetectResult({
+          success: false,
+          status: 'not_detected',
+          idcodes: [],
+          expectedIdcode: '0x41111043',
+          deviceCount: 0,
+          command: 'openFPGALoader --detect',
+          logs: [data.error],
+          hints: [{ code: 'detect_error', severity: 'error', title: 'Invalid Detect Settings', detail: data.error }],
+        });
+      } else {
+        setDetectResult(data);
+        updateActiveProject((p) => ({
+          ...p,
+          buildReport: {
+            ...p.buildReport,
+            hardwareHints: data.hints,
+            logs: { ...p.buildReport.logs, openFPGALoader: data.logs || [] },
+          },
+        }), data.success ? 'JTAG ECP5 (0x41111043) detected!' : `JTAG detect status: ${data.status}`);
+      }
+    } catch {
+      setDetectResult({
+        success: false,
+        status: 'toolchain_missing',
+        idcodes: [],
+        expectedIdcode: '0x41111043',
+        deviceCount: 0,
+        command: 'openFPGALoader --detect',
+        logs: ['Failed to reach /api/toolchain/detect.'],
+        hints: [{ code: 'toolchain_missing', severity: 'error', title: 'Server Unreachable', detail: 'Start backend server or connect Local Bridge.' }],
+      });
+    } finally {
+      setDetecting(false);
+    }
+  }, [activeProject.id, bridge.connected, flashOptions, updateActiveProject]);
+
   const handleVerifyYosys = async () => {
     setVerifying(true);
     setConsoleMsg(`Running Pre-Flight Verilog/LPF check for ${activeProject.filename}...`);
@@ -529,6 +673,7 @@ export default function App() {
     // Path B: Server Host Toolchain available
     if (bridge.hostToolchainAvailable) {
       try {
+        await ensureProjectPersisted(activeProject);
         const res = await fetch('/api/toolchain/verify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -540,8 +685,14 @@ export default function App() {
             files: preflight.generatedFiles,
           }),
         });
-        const data = await res.json();
-        if (res.ok) {
+        const data = (await res.json()) as {
+          success?: boolean;
+          error?: string;
+          hints?: DiagnosticHint[];
+          metrics?: ReturnType<typeof parseToolchainLogs>;
+          logs?: FpgaProject['buildReport']['logs'];
+        };
+        if (res.ok && data.metrics && data.logs) {
           updateActiveProject(
             (p) => ({
               ...p,
@@ -551,16 +702,17 @@ export default function App() {
                 runner: 'host-toolchain',
                 lastRunAt: nowStr,
                 targetFreqMhz: preflight.targetFreqMhz,
-                achievedFreqMhz: data.metrics.achievedFreqMhz,
-                lutsUsed: data.metrics.lutsUsed,
-                ebrUsed: data.metrics.ebrUsed,
-                pllUsed: data.metrics.pllUsed,
-                wnsNs: data.metrics.wnsNs,
-                tnsNs: data.metrics.tnsNs,
-                bitstreamBytes: data.metrics.bitstreamBytes,
-                criticalPaths: data.metrics.criticalPaths,
+                achievedFreqMhz: data.metrics!.achievedFreqMhz,
+                lutsUsed: data.metrics!.lutsUsed,
+                ebrUsed: data.metrics!.ebrUsed,
+                pllUsed: data.metrics!.pllUsed,
+                wnsNs: data.metrics!.wnsNs,
+                tnsNs: data.metrics!.tnsNs,
+                bitstreamBytes: data.metrics!.bitstreamBytes,
+                criticalPaths: data.metrics!.criticalPaths,
                 diagnostics: preflight.diagnostics,
-                logs: data.logs,
+                hardwareHints: data.hints || [],
+                logs: data.logs!,
               },
             }),
             data.success
@@ -571,6 +723,21 @@ export default function App() {
           setVerifying(false);
           setActiveView('timing-logs');
           return;
+        } else if (data.hints?.length || data.error) {
+          updateActiveProject((p) => ({
+            ...p,
+            buildReport: {
+              ...p.buildReport,
+              hardwareHints: data.hints || [
+                {
+                  code: 'toolchain_missing',
+                  severity: 'warning',
+                  title: 'Host Toolchain Unavailable',
+                  detail: data.error || 'Fell back to Browser Pre-Flight.',
+                },
+              ],
+            },
+          }));
         }
       } catch {
         // Fall through to honest pre-flight report
@@ -582,7 +749,7 @@ export default function App() {
       yosys: preflight.yosysLines,
       nextpnr: preflight.nextpnrLines,
       ecppack: ['[INFO] Connect Local Bridge (ws://127.0.0.1:8765) or Export ZIP and run make to pack bitstream.'],
-      openFPGALoader: [`[INFO] Ready to flash with: openFPGALoader -b colorlight-5a-75e ${activeProject.id}.bit`],
+      openFPGALoader: [`[INFO] Once design.bit is built, click Flash or run: openFPGALoader -c ft2232 --fpga-part LFE5U-25F-6BG256C --freq 100000 design.bit`],
     };
 
     updateActiveProject(
@@ -603,6 +770,7 @@ export default function App() {
           bitstreamBytes: 0,
           criticalPaths: [],
           diagnostics: preflight.diagnostics,
+          hardwareHints: bridge.doctor?.hints || [],
           logs: preflightLogs,
         },
       }),
@@ -654,6 +822,10 @@ export default function App() {
           projectId: activeProject.id,
           mode: flashOptions.mode,
           cable: flashOptions.cable,
+          freqHz: flashOptions.freqHz ?? 100000,
+          pins: flashOptions.pins?.trim() || undefined,
+          cableIndex: flashOptions.cableIndex ?? undefined,
+          icestudioCompat: Boolean(flashOptions.icestudioCompat),
           package: board.package,
           speedGrade: board.speedGrade,
           freq: preflight.targetFreqMhz,
@@ -666,6 +838,7 @@ export default function App() {
 
     if (bridge.hostToolchainAvailable) {
       try {
+        await ensureProjectPersisted(activeProject);
         const res = await fetch('/api/toolchain/flash', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -673,18 +846,41 @@ export default function App() {
             projectId: activeProject.id,
             mode: flashOptions.mode,
             cable: flashOptions.cable,
+            freqHz: flashOptions.freqHz ?? 100000,
+            pins: flashOptions.pins?.trim() || undefined,
+            cableIndex: flashOptions.cableIndex ?? undefined,
+            icestudioCompat: Boolean(flashOptions.icestudioCompat),
           }),
         });
-        const data = await res.json();
+        const data = (await res.json()) as {
+          success?: boolean;
+          error?: string;
+          logs?: string[];
+          hints?: DiagnosticHint[];
+        };
         if (res.ok) {
           updateActiveProject((p) => ({
             ...p,
             buildReport: {
               ...p.buildReport,
+              hardwareHints: data.hints || [],
               logs: { ...p.buildReport.logs, openFPGALoader: data.logs || [] },
             },
-          }), data.success ? 'Hardware flash complete.' : 'Hardware flash failed.');
+          }), data.success ? 'Hardware flash complete.' : 'Hardware flash failed — inspect hints in Timing & Logs.');
           await refreshBuildJobs(activeProject.id);
+          setActiveView('timing-logs');
+          return;
+        }
+        if (data.error) {
+          updateActiveProject((p) => ({
+            ...p,
+            buildReport: {
+              ...p.buildReport,
+              hardwareHints: data.hints || [
+                { code: 'flash_precondition', severity: 'error', title: 'Flash Precondition Failed', detail: data.error! },
+              ],
+            },
+          }), data.error);
           setActiveView('timing-logs');
           return;
         }
@@ -1070,7 +1266,7 @@ export default function App() {
             )}
 
             {activeView === 'timing-logs' && (
-              <TimingLogsView project={activeProject} buildJobs={buildJobs} />
+              <TimingLogsView project={activeProject} buildJobs={buildJobs} bridge={bridge} />
             )}
           </main>
         </div>
@@ -1095,6 +1291,10 @@ export default function App() {
         onChangeFlashOptions={setFlashOptions}
         onConnect={handleConnectBridge}
         onDisconnect={handleDisconnectBridge}
+        detectResult={detectResult}
+        detecting={detecting}
+        onRunDetect={handleRunDetect}
+        onRefreshDoctor={handleRefreshDoctor}
       />
 
       <NewProjectModal

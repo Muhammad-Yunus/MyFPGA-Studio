@@ -228,13 +228,13 @@ export const IpLibraryView: React.FC<IpLibraryViewProps> = ({
                   {/* Compact Header */}
                   <div className="px-3 pt-2.5 pb-2 border-b border-[#F1F5F9] flex items-start gap-2.5">
                     <div
-                      className="w-8 h-8 rounded-md flex items-center justify-center shrink-0 border border-black/10"
+                      className="w-10 h-10 rounded-md flex items-center justify-center shrink-0 border border-black/10"
                       style={{ backgroundColor: theme.accent }}
                     >
                       <HardwareSymbol
                         symbolKey={block.symbolKey}
                         stroke={theme.iconText}
-                        className="w-5 h-5"
+                        className="w-7 h-7"
                       />
                     </div>
                     <div className="min-w-0 flex-1">
