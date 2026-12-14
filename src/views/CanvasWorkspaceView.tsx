@@ -16,12 +16,14 @@ import {
   Minimize2,
   MousePointer,
   PanelRightOpen,
+  Play,
   Plus,
   Redo2,
   RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Trash2,
   Undo2,
   Upload,
@@ -30,7 +32,18 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { IP_COLLECTION_META, getAllCatalogBlocks, getBlockCollection, getIpBlock } from '../data/ipCatalog';
-import { BlockColorTheme, CanvasNode, CanvasWire, FpgaProject, IpBlockCollection, IpBlockDefinition, IpPort } from '../types/fpga';
+import {
+  BlockColorTheme,
+  CanvasDockTab,
+  CanvasNode,
+  CanvasWire,
+  FpgaProject,
+  IpBlockCollection,
+  IpBlockDefinition,
+  IpPort,
+  PipelineStageId,
+  PipelineStageStatus,
+} from '../types/fpga';
 import { CONNECTOR_BLOCK_IDS, generateTopVerilog, downloadTextFile } from '../utils/codeGenerators';
 import { computeCompactTidyLayout } from '../utils/canvasLayout';
 import { getExpandedSubPorts, parsePortSliceId, resolvePortWithSlice } from '../utils/portSlice';
@@ -44,6 +57,11 @@ interface CanvasWorkspaceViewProps {
   customIpBlocks?: IpBlockDefinition[];
   onSaveCustomIp?: (block: IpBlockDefinition) => Promise<void>;
   onUpdateProject: (updater: (prev: FpgaProject) => FpgaProject, logMsg?: string) => void;
+  activeDockTab?: CanvasDockTab;
+  onChangeDockTab?: (tab: CanvasDockTab) => void;
+  stageStates?: Record<PipelineStageId, PipelineStageStatus>;
+  runningStage?: PipelineStageId | null;
+  onRunStage?: (stage: PipelineStageId) => void;
 }
 
 const NODE_WIDTH = 296;
@@ -681,6 +699,11 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   customIpBlocks = [],
   onSaveCustomIp,
   onUpdateProject,
+  activeDockTab: controlledDockTab,
+  onChangeDockTab,
+  stageStates,
+  runningStage = null,
+  onRunStage,
 }) => {
   const [zoom, setZoom] = useState(0.85);
   const [pan, setPan] = useState({ x: 24, y: 20 });
@@ -692,6 +715,8 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
   const [expandedPortKeys, setExpandedPortKeys] = useState<Set<string>>(() => new Set());
   const [drawerMode, setDrawerMode] = useState<'collapsed' | 'compact' | 'expanded'>('compact');
+  const [localDockTab, setLocalDockTab] = useState<CanvasDockTab>('catalog');
+  const [copiedDockLog, setCopiedDockLog] = useState(false);
   const [catalogCollection, setCatalogCollection] = useState<'all' | 'custom' | IpBlockCollection>('all');
   const [catalogSearch, setCatalogSearch] = useState('');
   const [showTopRtlModal, setShowTopRtlModal] = useState(false);
@@ -701,6 +726,29 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   const [safetyWarning, setSafetyWarning] = useState<string | null>(null);
   const [customIpModalOpen, setCustomIpModalOpen] = useState(false);
   const [customIpPrefill, setCustomIpPrefill] = useState<string | undefined>(undefined);
+
+  const activeDockTab = controlledDockTab ?? localDockTab;
+  const setDockTab = useCallback(
+    (tab: CanvasDockTab) => {
+      setLocalDockTab(tab);
+      onChangeDockTab?.(tab);
+      setDrawerMode((m) => (m === 'collapsed' ? 'compact' : m));
+    },
+    [onChangeDockTab]
+  );
+
+  // When parent timeline runs a stage, auto-open the dock if collapsed so user sees logs
+  const prevControlledDockTabRef = useRef<CanvasDockTab | undefined>(controlledDockTab);
+  useEffect(() => {
+    if (
+      controlledDockTab &&
+      controlledDockTab !== prevControlledDockTabRef.current &&
+      controlledDockTab !== 'catalog'
+    ) {
+      setDrawerMode((m) => (m === 'collapsed' ? 'compact' : m));
+    }
+    prevControlledDockTabRef.current = controlledDockTab;
+  }, [controlledDockTab]);
 
   // Keep any bus port that already has sub-wire slice connections expanded automatically
   const effectiveExpandedPortKeys = useMemo(() => {
@@ -1619,16 +1667,23 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
           onMouseUp={handleMouseUp}
           onDragOver={(e) => e.preventDefault()}
           onDrop={handleDropOnCanvas}
-          className={`flex-1 bg-white relative overflow-hidden select-none ${
+          className={`flex-1 bg-[#F8FAFC] relative overflow-hidden select-none ${
             tool === 'pan' ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
           }`}
         >
-          {/* Transformed World */}
+          {/* Transformed World with 20px Snap / 100px Major Schematic Grid Lines */}
           <div
             data-canvas-bg="true"
-            className="absolute top-0 left-0 w-[3000px] h-[2000px] origin-top-left"
+            className="absolute top-0 left-0 w-[3000px] h-[2000px] origin-top-left border border-slate-200/90"
             style={{
               transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+              backgroundColor: '#FFFFFF',
+              backgroundImage:
+                'linear-gradient(to right, rgba(100, 116, 139, 0.22) 1px, transparent 1px), ' +
+                'linear-gradient(to bottom, rgba(100, 116, 139, 0.22) 1px, transparent 1px), ' +
+                'linear-gradient(to right, rgba(0, 151, 157, 0.11) 1px, transparent 1px), ' +
+                'linear-gradient(to bottom, rgba(0, 151, 157, 0.11) 1px, transparent 1px)',
+              backgroundSize: '100px 100px, 100px 100px, 20px 20px, 20px 20px',
             }}
           >
             {/* SVG Vivado-Style Orthogonal Wire Layer */}
@@ -2383,144 +2438,303 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
         )}
       </div>
 
-      {/* Expandable Vertical-Scrolling Bottom IP Blocks & Modules Catalog Dock */}
+      {/* Expandable Bottom Dock: IP Blocks & Modules Catalog + Per-Stage Pipeline Logs */}
       <div className="border-t border-[#DCE0E4] bg-[#F4F6F7] shrink-0 flex flex-col">
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-[#E2E8F0]">
-          <button
-            type="button"
-            onClick={() =>
-              setDrawerMode((m) => (m === 'collapsed' ? 'compact' : 'collapsed'))
-            }
-            className="flex items-center gap-2 text-[13px] font-semibold text-slate-800 hover:text-[#00979D] transition-colors"
-          >
-            {drawerMode === 'collapsed' ? (
-              <ChevronUp className="w-4 h-4 text-slate-500" />
-            ) : (
-              <ChevronDown className="w-4 h-4 text-slate-500" />
-            )}
-            <span>IP Blocks &amp; Modules Catalog (Drag to Canvas or Click to Insert)</span>
-            <span className="font-mono text-[11px] font-normal text-slate-500 tabular-nums">
-              ({catalogQuickBlocks.length})
-            </span>
-          </button>
+        {(() => {
+          const stageLogsMeta: Array<{
+            id: PipelineStageId;
+            label: string;
+            tool: string;
+            lines: string[];
+          }> = [
+            { id: 'synthesis', label: 'Synthesis Log', tool: 'yosys', lines: project.buildReport.logs.yosys || [] },
+            { id: 'pnr', label: 'Place & Route Log', tool: 'nextpnr-ecp5', lines: project.buildReport.logs.nextpnr || [] },
+            { id: 'bitstream', label: 'Bitstream Log', tool: 'ecppack', lines: project.buildReport.logs.ecppack || [] },
+            { id: 'flash', label: 'Flash Log', tool: 'openFPGALoader', lines: project.buildReport.logs.openFPGALoader || [] },
+          ];
+          const activeLogMeta = stageLogsMeta.find((s) => s.id === activeDockTab);
 
-          <div className="flex items-center gap-2">
-            {onSaveCustomIp && (
-              <button
-                type="button"
-                onClick={() => {
-                  setCustomIpPrefill(undefined);
-                  setCustomIpModalOpen(true);
-                }}
-                className="inline-flex items-center gap-1 rounded bg-[#E47128] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[#cf611c] transition-colors"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Create Custom IP</span>
-              </button>
-            )}
-            {drawerMode !== 'collapsed' && (
-              <>
-                <select
-                  aria-label="Filter IP Collection"
-                  value={catalogCollection}
-                  onChange={(e) =>
-                    setCatalogCollection(e.target.value as 'all' | 'custom' | IpBlockCollection)
-                  }
-                  className="rounded border border-[#DCE0E4] bg-white px-2 py-1 text-[11.5px] font-medium text-slate-700 focus:border-[#00979D] focus:outline-none"
-                >
-                  <option value="all">All Collections</option>
-                  <option value="custom">My Custom IPs</option>
-                  {IP_COLLECTION_META.map((col) => (
-                    <option key={col.id} value={col.id}>
-                      {col.label}
-                    </option>
-                  ))}
-                </select>
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={catalogSearch}
-                    onChange={(e) => setCatalogSearch(e.target.value)}
-                    placeholder="Filter IP blocks..."
-                    className="w-44 rounded border border-[#DCE0E4] bg-white pl-7 pr-2.5 py-1 text-[11.5px] text-slate-800 placeholder:text-slate-400 focus:border-[#00979D] focus:outline-none"
-                  />
+          const statusDotClass = (stageId: PipelineStageId) => {
+            const st = runningStage === stageId ? 'running' : stageStates?.[stageId] ?? 'idle';
+            if (st === 'running') return 'bg-[#00979D] animate-pulse';
+            if (st === 'success') return 'bg-emerald-500';
+            if (st === 'preflight') return 'bg-[#00979D]';
+            if (st === 'error') return 'bg-rose-500';
+            return 'bg-slate-300';
+          };
+
+          return (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-[#E2E8F0]">
+                <div className="flex items-center gap-1 min-w-0 overflow-x-auto">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDrawerMode((m) => (m === 'collapsed' ? 'compact' : 'collapsed'))
+                    }
+                    title={drawerMode === 'collapsed' ? 'Expand Bottom Dock' : 'Collapse Bottom Dock'}
+                    className="rounded p-1 text-slate-600 hover:bg-white hover:text-[#00979D] transition-colors shrink-0"
+                  >
+                    {drawerMode === 'collapsed' ? (
+                      <ChevronUp className="w-4 h-4" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4" />
+                    )}
+                  </button>
+
+                  {/* Catalog Tab */}
+                  <button
+                    type="button"
+                    onClick={() => setDockTab('catalog')}
+                    className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-[12px] font-semibold transition-colors whitespace-nowrap shrink-0 border ${
+                      activeDockTab === 'catalog'
+                        ? 'bg-white text-[#007B80] border-[#DCE0E4] shadow-2xs'
+                        : 'bg-transparent text-slate-600 border-transparent hover:bg-white/60 hover:text-slate-900'
+                    }`}
+                  >
+                    <span>IP Blocks &amp; Modules</span>
+                    <span className="font-mono text-[10.5px] font-normal text-slate-500 tabular-nums">
+                      ({catalogQuickBlocks.length})
+                    </span>
+                  </button>
+
+                  <div className="h-4 w-px bg-[#DCE0E4] mx-0.5 shrink-0" />
+
+                  {/* Separate Log Tabs per Stage */}
+                  {stageLogsMeta.map((tab) => {
+                    const isSelected = activeDockTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setDockTab(tab.id)}
+                        className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-[12px] font-medium transition-colors whitespace-nowrap shrink-0 border ${
+                          isSelected
+                            ? 'bg-white text-slate-900 border-[#DCE0E4] shadow-2xs font-semibold'
+                            : 'bg-transparent text-slate-600 border-transparent hover:bg-white/60 hover:text-slate-900'
+                        }`}
+                      >
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotClass(tab.id)}`} />
+                        <Terminal className="w-3 h-3 text-slate-400 shrink-0" />
+                        <span>{tab.label}</span>
+                        <span className="font-mono text-[10.5px] text-slate-400 tabular-nums">
+                          ({tab.lines.length})
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
-              </>
-            )}
 
-            <button
-              type="button"
-              onClick={() =>
-                setDrawerMode((m) => (m === 'expanded' ? 'compact' : 'expanded'))
-              }
-              title={drawerMode === 'expanded' ? 'Restore Compact Dock' : 'Expand Dock Height'}
-              className="inline-flex items-center gap-1 rounded border border-[#DCE0E4] bg-white px-2.5 py-1 text-[11.5px] font-medium text-slate-700 hover:bg-slate-50 transition-colors"
-            >
-              {drawerMode === 'expanded' ? (
-                <>
-                  <Minimize2 className="w-3.5 h-3.5 text-[#00979D]" />
-                  <span>Compact</span>
-                </>
-              ) : (
-                <>
-                  <Maximize2 className="w-3.5 h-3.5 text-[#00979D]" />
-                  <span>Expand Dock</span>
-                </>
-              )}
-            </button>
-          </div>
-        </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {activeDockTab === 'catalog' ? (
+                    <>
+                      {onSaveCustomIp && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCustomIpPrefill(undefined);
+                            setCustomIpModalOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1 rounded bg-[#E47128] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[#cf611c] transition-colors whitespace-nowrap"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Create Custom IP</span>
+                        </button>
+                      )}
+                      {drawerMode !== 'collapsed' && (
+                        <>
+                          <select
+                            aria-label="Filter IP Collection"
+                            value={catalogCollection}
+                            onChange={(e) =>
+                              setCatalogCollection(e.target.value as 'all' | 'custom' | IpBlockCollection)
+                            }
+                            className="rounded border border-[#DCE0E4] bg-white px-2 py-1 text-[11.5px] font-medium text-slate-700 focus:border-[#00979D] focus:outline-none"
+                          >
+                            <option value="all">All Collections</option>
+                            <option value="custom">My Custom IPs</option>
+                            {IP_COLLECTION_META.map((col) => (
+                              <option key={col.id} value={col.id}>
+                                {col.label}
+                              </option>
+                            ))}
+                          </select>
+                          <div className="relative">
+                            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                            <input
+                              type="text"
+                              value={catalogSearch}
+                              onChange={(e) => setCatalogSearch(e.target.value)}
+                              placeholder="Filter IP blocks..."
+                              className="w-40 rounded border border-[#DCE0E4] bg-white pl-7 pr-2.5 py-1 text-[11.5px] text-slate-800 placeholder:text-slate-400 focus:border-[#00979D] focus:outline-none"
+                            />
+                          </div>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    activeLogMeta && (
+                      <>
+                        <span className="hidden md:inline-block font-mono text-[11px] text-slate-500">
+                          {activeLogMeta.tool}
+                        </span>
+                        {onRunStage && (
+                          <button
+                            type="button"
+                            disabled={runningStage !== null}
+                            onClick={() => onRunStage(activeLogMeta.id)}
+                            className="inline-flex items-center gap-1 rounded bg-[#00979D] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[#007F85] disabled:opacity-50 transition-colors whitespace-nowrap"
+                          >
+                            <Play className="w-3 h-3" />
+                            <span>Run {activeLogMeta.label.replace(' Log', '')}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={activeLogMeta.lines.length === 0}
+                          onClick={() => {
+                            navigator.clipboard?.writeText(activeLogMeta.lines.join('\n'));
+                            setCopiedDockLog(true);
+                            window.setTimeout(() => setCopiedDockLog(false), 1400);
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-[#DCE0E4] bg-white px-2.5 py-1 text-[11.5px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-45 transition-colors whitespace-nowrap"
+                        >
+                          <Copy className="w-3 h-3 text-slate-500" />
+                          <span>{copiedDockLog ? 'Copied' : 'Copy Log'}</span>
+                        </button>
+                      </>
+                    )
+                  )}
 
-        {drawerMode !== 'collapsed' && (
-          <div
-            className={`px-4 py-3 overflow-y-auto overflow-x-hidden transition-all ${
-              drawerMode === 'expanded' ? 'max-h-[300px]' : 'max-h-[126px]'
-            }`}
-          >
-            {catalogQuickBlocks.length === 0 ? (
-              <div className="py-6 text-center text-xs text-slate-500">
-                No IP blocks match &ldquo;{catalogSearch}&rdquo;.
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDrawerMode((m) => (m === 'expanded' ? 'compact' : 'expanded'))
+                    }
+                    title={drawerMode === 'expanded' ? 'Restore Compact Dock' : 'Expand Dock Height'}
+                    className="inline-flex items-center gap-1 rounded border border-[#DCE0E4] bg-white px-2.5 py-1 text-[11.5px] font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                  >
+                    {drawerMode === 'expanded' ? (
+                      <>
+                        <Minimize2 className="w-3.5 h-3.5 text-[#00979D]" />
+                        <span>Compact</span>
+                      </>
+                    ) : (
+                      <>
+                        <Maximize2 className="w-3.5 h-3.5 text-[#00979D]" />
+                        <span>Expand Dock</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
-            ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 gap-2">
-                {catalogQuickBlocks.map((block) => {
-                  const palette = THEME_BLOCK_COLORS[block.colorTheme];
-                  return (
-                    <div
-                      key={block.id}
-                      draggable
-                      onDragStart={(e) => e.dataTransfer.setData('application/ecp5-block', block.id)}
-                      onClick={() =>
-                        addBlockAt(
-                          block,
-                          360 + (project.nodes.length % 4) * 60,
-                          140 + (project.nodes.length % 3) * 60
-                        )
-                      }
-                      style={{
-                        backgroundColor: palette.bg,
-                        color: palette.text,
-                        borderColor: palette.border,
-                      }}
-                      title={`${block.title} — ${block.subtitle}`}
-                      className="h-[78px] rounded-md border shadow-xs cursor-grab active:cursor-grabbing flex flex-col items-center justify-center px-2 py-1.5 text-center hover:brightness-105 transition-all"
-                    >
-                      <HardwareSymbol
-                        symbolKey={block.symbolKey}
-                        stroke={palette.text}
-                        className="w-8 h-8 mb-1 shrink-0"
-                      />
-                      <span className="text-[10.5px] font-medium leading-tight truncate w-full">
-                        {block.title}
-                      </span>
+
+              {drawerMode !== 'collapsed' && activeDockTab === 'catalog' && (
+                <div
+                  className={`px-4 py-3 overflow-y-auto overflow-x-hidden transition-all ${
+                    drawerMode === 'expanded' ? 'max-h-[300px]' : 'max-h-[126px]'
+                  }`}
+                >
+                  {catalogQuickBlocks.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-slate-500">
+                      No IP blocks match &ldquo;{catalogSearch}&rdquo;.
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 gap-2">
+                      {catalogQuickBlocks.map((block) => {
+                        const palette = THEME_BLOCK_COLORS[block.colorTheme];
+                        return (
+                          <div
+                            key={block.id}
+                            draggable
+                            onDragStart={(e) => e.dataTransfer.setData('application/ecp5-block', block.id)}
+                            onClick={() =>
+                              addBlockAt(
+                                block,
+                                360 + (project.nodes.length % 4) * 60,
+                                140 + (project.nodes.length % 3) * 60
+                              )
+                            }
+                            style={{
+                              backgroundColor: palette.bg,
+                              color: palette.text,
+                              borderColor: palette.border,
+                            }}
+                            title={`${block.title} — ${block.subtitle}`}
+                            className="h-[78px] rounded-md border shadow-xs cursor-grab active:cursor-grabbing flex flex-col items-center justify-center px-2 py-1.5 text-center hover:brightness-105 transition-all"
+                          >
+                            <HardwareSymbol
+                              symbolKey={block.symbolKey}
+                              stroke={palette.text}
+                              className="w-8 h-8 mb-1 shrink-0"
+                            />
+                            <span className="text-[10.5px] font-medium leading-tight truncate w-full">
+                              {block.title}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {drawerMode !== 'collapsed' && activeLogMeta && (
+                <div
+                  className={`px-3 py-2 bg-[#0F172A] text-slate-200 font-mono text-[11.5px] leading-relaxed overflow-y-auto select-text ${
+                    drawerMode === 'expanded' ? 'h-[280px]' : 'h-[144px]'
+                  }`}
+                >
+                  {activeLogMeta.lines.length === 0 ? (
+                    <div className="h-full flex items-center justify-between gap-4 px-2 text-slate-400">
+                      <span>
+                        No {activeLogMeta.tool} output recorded yet for{' '}
+                        <span className="text-slate-200">{project.filename}</span>.
+                      </span>
+                      {onRunStage && (
+                        <button
+                          type="button"
+                          disabled={runningStage !== null}
+                          onClick={() => onRunStage(activeLogMeta.id)}
+                          className="inline-flex items-center gap-1.5 rounded border border-[#00979D]/60 bg-[#00979D]/20 px-2.5 py-1 text-[11px] font-sans font-medium text-[#5EEAD4] hover:bg-[#00979D]/35 disabled:opacity-50"
+                        >
+                          <Play className="w-3 h-3" />
+                          Run {activeLogMeta.label.replace(' Log', '')}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-0.5">
+                      {activeLogMeta.lines.map((line, i) => {
+                        const upper = line.toUpperCase();
+                        const lineColor =
+                          upper.includes('[ERROR]') || upper.includes('ERROR:') || upper.includes('FAIL')
+                            ? 'text-rose-400'
+                            : upper.includes('[WARN]') || upper.includes('WARNING:')
+                            ? 'text-amber-300'
+                            : upper.includes('[PASS]') || upper.includes('PASS ') || upper.includes('DONE')
+                            ? 'text-emerald-400'
+                            : upper.includes('[CMD]')
+                            ? 'text-cyan-300'
+                            : upper.includes('[PRE-FLIGHT]') || upper.includes('[INFO]')
+                            ? 'text-sky-300'
+                            : 'text-slate-200';
+                        return (
+                          <div key={`${activeLogMeta.id}-${i}`} className="flex gap-3">
+                            <span className="w-7 shrink-0 text-right text-slate-500 select-none tabular-nums">
+                              {i + 1}
+                            </span>
+                            <span className={`whitespace-pre-wrap break-words ${lineColor}`}>{line}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          );
+        })()}
       </div>
 
       {/* Full-Screen Module Verilog RTL Modal */}

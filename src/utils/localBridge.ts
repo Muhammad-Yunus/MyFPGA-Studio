@@ -113,7 +113,8 @@ function buildFlashArgs(msg, detectOnly) {
   return args;
 }
 
-async function runVerify(ws, workDir, msg) {
+async function syncWorkspaceFiles(workDir, msg) {
+  if (!msg.files) return [];
   const ipDir = path.join(workDir, 'ip');
   if (fs.existsSync(ipDir)) fs.rmSync(ipDir, { recursive: true, force: true });
   for (const [fname, content] of Object.entries(msg.files || {})) {
@@ -121,19 +122,31 @@ async function runVerify(ws, workDir, msg) {
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, String(content), 'utf8');
   }
-
-  const ipFiles = fs.existsSync(ipDir)
+  return fs.existsSync(ipDir)
     ? fs.readdirSync(ipDir).filter((f) => f.endsWith('.v')).map((f) => 'ip/' + f)
     : [];
+}
+
+async function runStagePipeline(ws, workDir, msg, targetStage) {
+  const ipFiles = await syncWorkspaceFiles(workDir, msg);
   const pkg = sanitizeId(msg.package || 'CABGA256');
   const speed = String(msg.speedGrade || '6').replace(/[^0-9]/g, '') || '6';
   const freq = Number(msg.freq) || 50;
-
-  await runStep(ws, 'yosys', 'yosys', ['-p', \`read_verilog top.v \${ipFiles.join(' ')}; synth_ecp5 -top top -json design.json\`], workDir);
-  await runStep(ws, 'nextpnr', 'nextpnr-ecp5', ['--25k', '--package', pkg, '--speed', speed, '--json', 'design.json', '--lpf', 'colorlight_5a75e.lpf', '--textcfg', 'design.config', '--freq', String(freq)], workDir);
-  await runStep(ws, 'ecppack', 'ecppack', ['--compress', '--freq', '62.0', 'design.config', 'design.bit'], workDir);
-
+  const jsonPath = path.join(workDir, 'design.json');
+  const cfgPath = path.join(workDir, 'design.config');
   const bitPath = path.join(workDir, 'design.bit');
+
+  if (targetStage === 'synthesis' || targetStage === 'verify' || msg.files || !fs.existsSync(jsonPath)) {
+    await runStep(ws, 'yosys', 'yosys', ['-p', \`read_verilog top.v \${ipFiles.join(' ')}; synth_ecp5 -top top -json design.json\`], workDir);
+  }
+  if (targetStage === 'synthesis') return 0;
+
+  if (targetStage === 'pnr' || targetStage === 'verify' || msg.files || !fs.existsSync(cfgPath)) {
+    await runStep(ws, 'nextpnr', 'nextpnr-ecp5', ['--25k', '--package', pkg, '--speed', speed, '--json', 'design.json', '--lpf', 'colorlight_5a75e.lpf', '--textcfg', 'design.config', '--freq', String(freq)], workDir);
+  }
+  if (targetStage === 'pnr') return 0;
+
+  await runStep(ws, 'ecppack', 'ecppack', ['--compress', '--freq', '62.0', 'design.config', 'design.bit'], workDir);
   return fs.existsSync(bitPath) ? fs.statSync(bitPath).size : 0;
 }
 
@@ -159,9 +172,9 @@ wss.on('connection', (ws) => {
     const workDir = path.join(WORKSPACE_ROOT, sanitizeId(msg.projectId));
     fs.mkdirSync(workDir, { recursive: true });
     try {
-      if (msg.action === 'verify') {
-        const bitstreamBytes = await runVerify(ws, workDir, msg);
-        ws.send(JSON.stringify({ type: 'done', action: 'verify', success: true, bitstreamBytes }));
+      if (msg.action === 'verify' || msg.action === 'synthesis' || msg.action === 'pnr' || msg.action === 'bitstream') {
+        const bitstreamBytes = await runStagePipeline(ws, workDir, msg, msg.action);
+        ws.send(JSON.stringify({ type: 'done', action: msg.action, success: true, bitstreamBytes }));
       } else if (msg.action === 'detect') {
         const args = buildFlashArgs(msg, true);
         await runStep(ws, 'openFPGALoader', 'openFPGALoader', args, workDir);
@@ -170,9 +183,9 @@ wss.on('connection', (ws) => {
         const bitPath = path.join(workDir, 'design.bit');
         if (!fs.existsSync(bitPath)) {
           if (msg.files) {
-            await runVerify(ws, workDir, msg);
+            await runStagePipeline(ws, workDir, msg, 'verify');
           } else {
-            throw new Error('design.bit not found. Run Verify (Yosys) first.');
+            throw new Error('design.bit not found. Run Generate Bitstream first.');
           }
         }
         const args = buildFlashArgs(msg, false);
@@ -267,23 +280,33 @@ def build_flash_args(msg, detect_only=False):
         args.append("design.bit")
     return args
 
-async def run_verify(ws, cwd, msg):
+async def run_stage_pipeline(ws, cwd, msg, target_stage):
     ip_dir = os.path.join(cwd, "ip")
-    if os.path.exists(ip_dir):
-        shutil.rmtree(ip_dir)
-    for rel, content in (msg.get("files") or {}).items():
-        p = safe_join(cwd, rel)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(str(content))
+    if msg.get("files"):
+        if os.path.exists(ip_dir):
+            shutil.rmtree(ip_dir)
+        for rel, content in (msg.get("files") or {}).items():
+            p = safe_join(cwd, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(str(content))
     ip_files = [f"ip/{f}" for f in os.listdir(ip_dir) if f.endswith(".v")] if os.path.exists(ip_dir) else []
     pkg = sanitize_id(msg.get("package") or "CABGA256")
     speed = re.sub(r"[^0-9]", "", str(msg.get("speedGrade") or "6")) or "6"
     freq = str(msg.get("freq") or 50)
-    await run_step(ws, "yosys", ["yosys", "-p", f"read_verilog top.v {' '.join(ip_files)}; synth_ecp5 -top top -json design.json"], cwd)
-    await run_step(ws, "nextpnr", ["nextpnr-ecp5", "--25k", "--package", pkg, "--speed", speed, "--json", "design.json", "--lpf", "colorlight_5a75e.lpf", "--textcfg", "design.config", "--freq", freq], cwd)
-    await run_step(ws, "ecppack", ["ecppack", "--compress", "--freq", "62.0", "design.config", "design.bit"], cwd)
+    json_path = os.path.join(cwd, "design.json")
+    cfg_path = os.path.join(cwd, "design.config")
     bit_path = os.path.join(cwd, "design.bit")
+
+    if target_stage in ("synthesis", "verify") or msg.get("files") or not os.path.exists(json_path):
+        await run_step(ws, "yosys", ["yosys", "-p", f"read_verilog top.v {' '.join(ip_files)}; synth_ecp5 -top top -json design.json"], cwd)
+    if target_stage == "synthesis":
+        return 0
+    if target_stage in ("pnr", "verify") or msg.get("files") or not os.path.exists(cfg_path):
+        await run_step(ws, "nextpnr", ["nextpnr-ecp5", "--25k", "--package", pkg, "--speed", speed, "--json", "design.json", "--lpf", "colorlight_5a75e.lpf", "--textcfg", "design.config", "--freq", freq], cwd)
+    if target_stage == "pnr":
+        return 0
+    await run_step(ws, "ecppack", ["ecppack", "--compress", "--freq", "62.0", "design.config", "design.bit"], cwd)
     return os.path.getsize(bit_path) if os.path.exists(bit_path) else 0
 
 async def handle(ws):
@@ -300,9 +323,9 @@ async def handle(ws):
         cwd = os.path.join(WORKSPACE_ROOT, sanitize_id(msg.get("projectId")))
         os.makedirs(cwd, exist_ok=True)
         try:
-            if action == "verify":
-                bit_bytes = await run_verify(ws, cwd, msg)
-                await ws.send(json.dumps({"type": "done", "action": "verify", "success": True, "bitstreamBytes": bit_bytes}))
+            if action in ("verify", "synthesis", "pnr", "bitstream"):
+                bit_bytes = await run_stage_pipeline(ws, cwd, msg, action)
+                await ws.send(json.dumps({"type": "done", "action": action, "success": True, "bitstreamBytes": bit_bytes}))
             elif action == "detect":
                 await run_step(ws, "openFPGALoader", build_flash_args(msg, True), cwd)
                 await ws.send(json.dumps({"type": "done", "action": "detect", "success": True}))
@@ -310,9 +333,9 @@ async def handle(ws):
                 bit_path = os.path.join(cwd, "design.bit")
                 if not os.path.exists(bit_path):
                     if msg.get("files"):
-                        await run_verify(ws, cwd, msg)
+                        await run_stage_pipeline(ws, cwd, msg, "verify")
                     else:
-                        raise RuntimeError("design.bit not found. Run Verify first.")
+                        raise RuntimeError("design.bit not found. Run Generate Bitstream first.")
                 await run_step(ws, "openFPGALoader", build_flash_args(msg, False), cwd)
                 bit_bytes = os.path.getsize(bit_path) if os.path.exists(bit_path) else 0
                 await ws.send(json.dumps({"type": "done", "action": "flash", "success": True, "bitstreamBytes": bit_bytes}))
@@ -328,7 +351,7 @@ asyncio.run(main())
 `;
 
 export interface BridgeDonePayload {
-  action: 'verify' | 'flash' | 'detect';
+  action: 'verify' | 'synthesis' | 'pnr' | 'bitstream' | 'flash' | 'detect';
   success: boolean;
   bitstreamBytes?: number;
   error?: string;

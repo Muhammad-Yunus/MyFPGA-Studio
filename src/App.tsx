@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   Archive,
   Blocks,
   Check,
+  ChevronRight,
   Clock,
   Cpu,
   FolderKanban,
   FolderUp,
   LayoutGrid,
+  Loader2,
   PanelLeftClose,
   Upload,
 } from 'lucide-react';
@@ -19,12 +22,15 @@ import { COLORLIGHT_BOARDS } from './data/boards';
 import {
   BridgeState,
   BuildJobRecord,
+  CanvasDockTab,
   DiagnosticHint,
   FlashOptions,
   FpgaProject,
   IpBlockDefinition,
   JtagDetectResult,
   NavView,
+  PipelineStageId,
+  PipelineStageStatus,
   ToolchainDoctorReport,
 } from './types/fpga';
 import {
@@ -55,6 +61,72 @@ const NAV_ITEMS: Array<{ id: NavView; label: string; icon: React.ComponentType<{
   { id: 'timing-logs', label: 'Timing & Logs', icon: Clock },
 ];
 
+const PIPELINE_STAGES: Array<{
+  id: PipelineStageId;
+  step: number;
+  label: string;
+  tool: string;
+}> = [
+  { id: 'synthesis', step: 1, label: 'Synthesis', tool: 'Yosys (synth_ecp5)' },
+  { id: 'pnr', step: 2, label: 'Place & Route', tool: 'nextpnr-ecp5' },
+  { id: 'bitstream', step: 3, label: 'Generate Bitstream', tool: 'ecppack' },
+  { id: 'flash', step: 4, label: 'Flash', tool: 'openFPGALoader' },
+];
+
+function deriveStageStates(
+  rep: FpgaProject['buildReport']
+): Record<PipelineStageId, PipelineStageStatus> {
+  const explicit = rep.stageStates || {};
+  const synthFallback: PipelineStageStatus =
+    explicit.synthesis ||
+    (rep.status === 'idle'
+      ? 'idle'
+      : rep.status === 'running'
+      ? 'running'
+      : rep.runner === 'preflight'
+      ? rep.status === 'error'
+        ? 'error'
+        : 'preflight'
+      : rep.logs.yosys.length > 0
+      ? rep.status === 'error' && rep.logs.nextpnr.length === 0
+        ? 'error'
+        : 'success'
+      : 'idle');
+
+  const pnrFallback: PipelineStageStatus =
+    explicit.pnr ||
+    (rep.status === 'idle'
+      ? 'idle'
+      : rep.runner === 'preflight'
+      ? rep.status === 'error'
+        ? 'error'
+        : 'preflight'
+      : rep.logs.nextpnr.length > 0
+      ? rep.status === 'error' && rep.logs.ecppack.length === 0
+        ? 'error'
+        : 'success'
+      : 'idle');
+
+  const bitstreamFallback: PipelineStageStatus =
+    explicit.bitstream ||
+    (rep.bitstreamBytes > 0
+      ? 'success'
+      : rep.runner === 'preflight' && rep.status === 'success'
+      ? 'preflight'
+      : rep.logs.ecppack.length > 0 && rep.status === 'error'
+      ? 'error'
+      : 'idle');
+
+  const flashFallback: PipelineStageStatus = explicit.flash || 'idle';
+
+  return {
+    synthesis: synthFallback,
+    pnr: pnrFallback,
+    bitstream: bitstreamFallback,
+    flash: flashFallback,
+  };
+}
+
 export default function App() {
   const [projects, setProjects] = useState<FpgaProject[]>(INITIAL_PROJECTS);
   const [activeProjectId, setActiveProjectId] = useState<string>(INITIAL_PROJECTS[0].id);
@@ -66,7 +138,8 @@ export default function App() {
   const [consoleMsg, setConsoleMsg] = useState<string>(
     'Connecting to SQLite workspace...'
   );
-  const [verifying, setVerifying] = useState(false);
+  const [runningStage, setRunningStage] = useState<PipelineStageId | null>(null);
+  const [canvasDockTab, setCanvasDockTab] = useState<CanvasDockTab>('catalog');
   const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
   const [newProjModalOpen, setNewProjModalOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -312,7 +385,7 @@ export default function App() {
         openFPGALoader: [...bridgeLogsBufferRef.current.openFPGALoader],
       };
 
-      setVerifying(false);
+      setRunningStage(null);
 
       if (payload.action === 'detect') {
         setDetecting(false);
@@ -333,54 +406,117 @@ export default function App() {
         return;
       }
 
-      if (payload.action === 'verify') {
-        const metrics = parseToolchainLogs(
-          logs.yosys,
-          logs.nextpnr,
-          payload.bitstreamBytes || 0,
-          targetFreq
-        );
+      if (
+        payload.action === 'verify' ||
+        payload.action === 'synthesis' ||
+        payload.action === 'pnr' ||
+        payload.action === 'bitstream'
+      ) {
         const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+        const stageAction = payload.action;
 
         updateProjectById(
           targetProjId,
-          (p) => ({
-            ...p,
-            buildReport: {
-              ...p.buildReport,
-              status: payload.success ? 'success' : 'error',
-              runner: 'local-bridge',
-              lastRunAt: nowStr,
-              targetFreqMhz: targetFreq,
-              achievedFreqMhz: metrics.achievedFreqMhz,
-              lutsUsed: metrics.lutsUsed,
-              ebrUsed: metrics.ebrUsed,
-              pllUsed: metrics.pllUsed,
-              wnsNs: metrics.wnsNs,
-              tnsNs: metrics.tnsNs,
-              bitstreamBytes: metrics.bitstreamBytes,
-              criticalPaths: metrics.criticalPaths,
-              diagnostics: ctx?.diagnostics || p.buildReport.diagnostics || [],
-              logs,
-            },
-          }),
+          (p) => {
+            const mergedLogs = {
+              yosys: logs.yosys.length > 0 ? logs.yosys : p.buildReport.logs.yosys,
+              nextpnr:
+                stageAction === 'synthesis'
+                  ? []
+                  : logs.nextpnr.length > 0
+                  ? logs.nextpnr
+                  : p.buildReport.logs.nextpnr,
+              ecppack:
+                stageAction === 'synthesis' || stageAction === 'pnr'
+                  ? []
+                  : logs.ecppack.length > 0
+                  ? logs.ecppack
+                  : p.buildReport.logs.ecppack,
+              openFPGALoader:
+                stageAction === 'synthesis' || stageAction === 'pnr'
+                  ? p.buildReport.logs.openFPGALoader
+                  : logs.openFPGALoader.length > 0
+                  ? logs.openFPGALoader
+                  : p.buildReport.logs.openFPGALoader,
+            };
+            const metrics = parseToolchainLogs(
+              mergedLogs.yosys,
+              mergedLogs.nextpnr,
+              payload.bitstreamBytes || (stageAction === 'bitstream' || stageAction === 'verify' ? 0 : p.buildReport.bitstreamBytes),
+              targetFreq
+            );
+            const prevStates = deriveStageStates(p.buildReport);
+            const nextStates: Record<PipelineStageId, PipelineStageStatus> = {
+              synthesis:
+                stageAction === 'synthesis'
+                  ? payload.success
+                    ? 'success'
+                    : 'error'
+                  : logs.yosys.length > 0 || payload.success
+                  ? 'success'
+                  : prevStates.synthesis,
+              pnr:
+                stageAction === 'synthesis'
+                  ? 'idle'
+                  : stageAction === 'pnr'
+                  ? payload.success
+                    ? 'success'
+                    : 'error'
+                  : logs.nextpnr.length > 0 || payload.success
+                  ? 'success'
+                  : prevStates.pnr,
+              bitstream:
+                stageAction === 'synthesis' || stageAction === 'pnr'
+                  ? 'idle'
+                  : payload.success
+                  ? 'success'
+                  : 'error',
+              flash: stageAction === 'synthesis' || stageAction === 'pnr' ? 'idle' : prevStates.flash,
+            };
+
+            return {
+              ...p,
+              buildReport: {
+                ...p.buildReport,
+                status: payload.success ? 'success' : 'error',
+                runner: 'local-bridge',
+                lastRunAt: nowStr,
+                stageStates: nextStates,
+                targetFreqMhz: targetFreq,
+                achievedFreqMhz: stageAction === 'synthesis' ? 0 : metrics.achievedFreqMhz,
+                lutsUsed: metrics.lutsUsed,
+                ebrUsed: metrics.ebrUsed,
+                pllUsed: metrics.pllUsed,
+                wnsNs: stageAction === 'synthesis' ? 0 : metrics.wnsNs,
+                tnsNs: stageAction === 'synthesis' ? 0 : metrics.tnsNs,
+                bitstreamBytes:
+                  stageAction === 'synthesis' || stageAction === 'pnr'
+                    ? 0
+                    : metrics.bitstreamBytes,
+                criticalPaths: stageAction === 'synthesis' ? [] : metrics.criticalPaths,
+                diagnostics: ctx?.diagnostics || p.buildReport.diagnostics || [],
+                logs: mergedLogs,
+              },
+            };
+          },
           payload.success
-            ? `Hardware synthesis complete: Fmax ${metrics.achievedFreqMhz.toFixed(1)} MHz (${metrics.lutsUsed} LUT4, ${metrics.bitstreamBytes.toLocaleString()} B bitstream).`
-            : `Synthesis/P&R failed: ${payload.error || 'see logs in Timing & Logs view.'}`
+            ? `${stageAction.toUpperCase()} completed via Local Bridge.`
+            : `${stageAction.toUpperCase()} failed: ${payload.error || 'review stage logs.'}`
         );
 
+        const metricsForJob = parseToolchainLogs(logs.yosys, logs.nextpnr, payload.bitstreamBytes || 0, targetFreq);
         await recordBuildJob(targetProjId, {
-          action: 'verify',
+          action: stageAction,
           runner: 'local-bridge',
           status: payload.success ? 'success' : 'error',
           targetFreqMhz: targetFreq,
-          achievedFreqMhz: metrics.achievedFreqMhz || null,
-          lutsUsed: metrics.lutsUsed,
-          ebrUsed: metrics.ebrUsed,
-          pllUsed: metrics.pllUsed,
-          wnsNs: metrics.wnsNs,
-          tnsNs: metrics.tnsNs,
-          bitstreamBytes: metrics.bitstreamBytes,
+          achievedFreqMhz: metricsForJob.achievedFreqMhz || null,
+          lutsUsed: metricsForJob.lutsUsed,
+          ebrUsed: metricsForJob.ebrUsed,
+          pllUsed: metricsForJob.pllUsed,
+          wnsNs: metricsForJob.wnsNs,
+          tnsNs: metricsForJob.tnsNs,
+          bitstreamBytes: payload.bitstreamBytes ?? null,
           logs,
         });
       } else if (payload.action === 'flash') {
@@ -390,6 +526,10 @@ export default function App() {
             ...p,
             buildReport: {
               ...p.buildReport,
+              stageStates: {
+                ...deriveStageStates(p.buildReport),
+                flash: payload.success ? 'success' : 'error',
+              },
               logs: {
                 ...p.buildReport.logs,
                 openFPGALoader: logs.openFPGALoader,
@@ -397,7 +537,7 @@ export default function App() {
             },
           }),
           payload.success
-            ? `Bitsteam flashed to Colorlight 5A-75E (${flashOptions.mode.toUpperCase()}) via openFPGALoader.`
+            ? `Bitstream flashed to Colorlight 5A-75E (${flashOptions.mode.toUpperCase()}) via openFPGALoader.`
             : `Flash failed: ${payload.error || 'check JTAG cable & Local Bridge logs.'}`
         );
 
@@ -576,244 +716,54 @@ export default function App() {
     }
   }, [activeProject.id, bridge.connected, flashOptions, updateActiveProject]);
 
-  const handleVerifyYosys = async () => {
-    setVerifying(true);
-    setConsoleMsg(`Running Pre-Flight Verilog/LPF check for ${activeProject.filename}...`);
-
+  const handleFlash = async () => {
+    setCanvasDockTab('flash');
     const preflight = verifyProjectPreflight(activeProject, customIpBlocks);
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
     if (!preflight.passed) {
-      const errCount = preflight.diagnostics.filter((d) => d.severity === 'error').length;
-      const logs = {
-        yosys: preflight.yosysLines,
-        nextpnr: preflight.nextpnrLines,
-        ecppack: [],
-        openFPGALoader: [],
-      };
-      updateActiveProject(
-        (p) => ({
-          ...p,
-          buildReport: {
-            ...p.buildReport,
-            status: 'error',
-            runner: 'preflight',
-            lastRunAt: nowStr,
-            targetFreqMhz: preflight.targetFreqMhz,
-            achievedFreqMhz: 0,
-            lutsUsed: preflight.estimatedLuts,
-            ebrUsed: preflight.estimatedEbrs,
-            pllUsed: preflight.estimatedPlls,
-            wnsNs: 0,
-            tnsNs: 0,
-            bitstreamBytes: 0,
-            criticalPaths: [],
-            diagnostics: preflight.diagnostics,
-            logs,
-          },
-        }),
-        `Pre-Flight failed with ${errCount} error(s). Review diagnostics in Timing & Logs.`
-      );
-      await recordBuildJob(activeProject.id, {
-        action: 'preflight',
-        runner: 'preflight',
-        status: 'error',
-        targetFreqMhz: preflight.targetFreqMhz,
-        achievedFreqMhz: null,
-        lutsUsed: preflight.estimatedLuts,
-        ebrUsed: preflight.estimatedEbrs,
-        pllUsed: preflight.estimatedPlls,
-        wnsNs: null,
-        tnsNs: null,
-        bitstreamBytes: null,
-        logs,
-      });
-      setVerifying(false);
-      setActiveView('timing-logs');
-      return;
-    }
-
-    const board = COLORLIGHT_BOARDS[activeProject.boardRevision];
-
-    // Path A: Local Bridge WebSocket connected on workstation
-    if (bridge.connected && wsRef.current?.readyState === WebSocket.OPEN) {
-      bridgeLogsBufferRef.current = { yosys: [], nextpnr: [], ecppack: [], openFPGALoader: [] };
-      pendingBridgeContextRef.current = {
-        projectId: activeProject.id,
-        targetFreqMhz: preflight.targetFreqMhz,
-        diagnostics: preflight.diagnostics,
-      };
-      updateActiveProject(
-        (p) => ({
-          ...p,
-          buildReport: {
-            ...p.buildReport,
-            status: 'running',
-            runner: 'local-bridge',
-            diagnostics: preflight.diagnostics,
-            logs: { yosys: [], nextpnr: [], ecppack: [], openFPGALoader: [] },
-          },
-        }),
-        `Streaming real Yosys + nextpnr-ecp5 + ecppack build over Local Bridge...`
-      );
-      wsRef.current.send(
-        JSON.stringify({
-          action: 'verify',
-          projectId: activeProject.id,
-          package: board.package,
-          speedGrade: board.speedGrade,
-          freq: preflight.targetFreqMhz,
-          files: preflight.generatedFiles,
-        })
-      );
-      setActiveView('timing-logs');
-      return;
-    }
-
-    // Path B: Server Host Toolchain available
-    if (bridge.hostToolchainAvailable) {
-      try {
-        await ensureProjectPersisted(activeProject);
-        const res = await fetch('/api/toolchain/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            projectId: activeProject.id,
-            freq: preflight.targetFreqMhz,
-            pkg: board.package,
-            speedGrade: board.speedGrade,
-            files: preflight.generatedFiles,
-          }),
-        });
-        const data = (await res.json()) as {
-          success?: boolean;
-          error?: string;
-          hints?: DiagnosticHint[];
-          metrics?: ReturnType<typeof parseToolchainLogs>;
-          logs?: FpgaProject['buildReport']['logs'];
-        };
-        if (res.ok && data.metrics && data.logs) {
-          updateActiveProject(
-            (p) => ({
-              ...p,
-              buildReport: {
-                ...p.buildReport,
-                status: data.success ? 'success' : 'error',
-                runner: 'host-toolchain',
-                lastRunAt: nowStr,
-                targetFreqMhz: preflight.targetFreqMhz,
-                achievedFreqMhz: data.metrics!.achievedFreqMhz,
-                lutsUsed: data.metrics!.lutsUsed,
-                ebrUsed: data.metrics!.ebrUsed,
-                pllUsed: data.metrics!.pllUsed,
-                wnsNs: data.metrics!.wnsNs,
-                tnsNs: data.metrics!.tnsNs,
-                bitstreamBytes: data.metrics!.bitstreamBytes,
-                criticalPaths: data.metrics!.criticalPaths,
-                diagnostics: preflight.diagnostics,
-                hardwareHints: data.hints || [],
-                logs: data.logs!,
-              },
-            }),
-            data.success
-              ? `Host toolchain synthesis complete (${data.metrics.achievedFreqMhz.toFixed(1)} MHz).`
-              : 'Host toolchain build failed. Check logs.'
-          );
-          await refreshBuildJobs(activeProject.id);
-          setVerifying(false);
-          setActiveView('timing-logs');
-          return;
-        } else if (data.hints?.length || data.error) {
-          updateActiveProject((p) => ({
-            ...p,
-            buildReport: {
-              ...p.buildReport,
-              hardwareHints: data.hints || [
-                {
-                  code: 'toolchain_missing',
-                  severity: 'warning',
-                  title: 'Host Toolchain Unavailable',
-                  detail: data.error || 'Fell back to Browser Pre-Flight.',
-                },
-              ],
-            },
-          }));
-        }
-      } catch {
-        // Fall through to honest pre-flight report
-      }
-    }
-
-    // Path C: Honest Browser Pre-Flight Mode (no fake Fmax or fake bitstream bytes)
-    const preflightLogs = {
-      yosys: preflight.yosysLines,
-      nextpnr: preflight.nextpnrLines,
-      ecppack: ['[INFO] Connect Local Bridge (ws://127.0.0.1:8765) or Export ZIP and run make to pack bitstream.'],
-      openFPGALoader: [`[INFO] Once design.bit is built, click Flash or run: openFPGALoader -c ft2232 --fpga-part LFE5U-25F-6BG256C --freq 100000 design.bit`],
-    };
-
-    updateActiveProject(
-      (p) => ({
+      updateActiveProject((p) => ({
         ...p,
         buildReport: {
           ...p.buildReport,
-          status: 'success',
-          runner: 'preflight',
-          lastRunAt: nowStr,
-          targetFreqMhz: preflight.targetFreqMhz,
-          achievedFreqMhz: 0,
-          lutsUsed: preflight.estimatedLuts,
-          ebrUsed: preflight.estimatedEbrs,
-          pllUsed: preflight.estimatedPlls,
-          wnsNs: 0,
-          tnsNs: 0,
-          bitstreamBytes: 0,
-          criticalPaths: [],
+          status: 'error',
+          stageStates: {
+            ...deriveStageStates(p.buildReport),
+            flash: 'error',
+          },
           diagnostics: preflight.diagnostics,
-          hardwareHints: bridge.doctor?.hints || [],
-          logs: preflightLogs,
+          logs: {
+            ...p.buildReport.logs,
+            yosys: preflight.yosysLines,
+            nextpnr: preflight.nextpnrLines,
+            openFPGALoader: ['[ERROR] Flash aborted: fix RTL / LPF Pre-Flight errors in Synthesis / Place & Route first.'],
+          },
         },
-      }),
-      `Pre-Flight PASS (${preflight.estimatedLuts} est. LUTs, ${activeProject.pins.length} pins). Connect Local Bridge for Yosys/nextpnr-ecp5.`
-    );
-
-    await recordBuildJob(activeProject.id, {
-      action: 'preflight',
-      runner: 'preflight',
-      status: 'success',
-      targetFreqMhz: preflight.targetFreqMhz,
-      achievedFreqMhz: null,
-      lutsUsed: preflight.estimatedLuts,
-      ebrUsed: preflight.estimatedEbrs,
-      pllUsed: preflight.estimatedPlls,
-      wnsNs: null,
-      tnsNs: null,
-      bitstreamBytes: null,
-      logs: preflightLogs,
-    });
-
-    setVerifying(false);
-    setActiveView('timing-logs');
-  };
-
-  const handleFlash = async () => {
-    const preflight = verifyProjectPreflight(activeProject, customIpBlocks);
-    if (!preflight.passed) {
-      setConsoleMsg('Cannot flash: schematic has Pre-Flight errors. Fix diagnostics first.');
-      setActiveView('timing-logs');
+      }), 'Cannot flash: schematic has Pre-Flight errors. Fix diagnostics first.');
+      if (activeView !== 'canvas') setActiveView('timing-logs');
       return;
     }
 
     const board = COLORLIGHT_BOARDS[activeProject.boardRevision];
 
     if (bridge.connected && wsRef.current?.readyState === WebSocket.OPEN) {
+      setRunningStage('flash');
       bridgeLogsBufferRef.current.openFPGALoader = [];
       pendingBridgeContextRef.current = {
         projectId: activeProject.id,
         targetFreqMhz: preflight.targetFreqMhz,
         diagnostics: preflight.diagnostics,
       };
-      setConsoleMsg(
+      updateActiveProject(
+        (p) => ({
+          ...p,
+          buildReport: {
+            ...p.buildReport,
+            stageStates: {
+              ...deriveStageStates(p.buildReport),
+              flash: 'running',
+            },
+            logs: { ...p.buildReport.logs, openFPGALoader: [] },
+          },
+        }),
         `Flashing ${activeProject.filename} (${flashOptions.mode.toUpperCase()}) via openFPGALoader...`
       );
       wsRef.current.send(
@@ -832,13 +782,59 @@ export default function App() {
           files: buildProjectSourceBundle(activeProject, customIpBlocks),
         })
       );
-      setActiveView('timing-logs');
       return;
     }
 
     if (bridge.hostToolchainAvailable) {
+      setRunningStage('flash');
       try {
         await ensureProjectPersisted(activeProject);
+        // Ensure bitstream exists first if user jumped straight to Flash
+        if ((activeProject.buildReport.stageStates?.bitstream ?? 'idle') !== 'success') {
+          const bitRes = await fetch('/api/toolchain/stage', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              stage: 'bitstream',
+              projectId: activeProject.id,
+              freq: preflight.targetFreqMhz,
+              pkg: board.package,
+              speedGrade: board.speedGrade,
+              files: preflight.generatedFiles,
+            }),
+          });
+          const bitData = (await bitRes.json()) as {
+            success?: boolean;
+            metrics?: ReturnType<typeof parseToolchainLogs>;
+            logs?: FpgaProject['buildReport']['logs'];
+          };
+          if (bitRes.ok && bitData.logs) {
+            updateActiveProject((p) => ({
+              ...p,
+              buildReport: {
+                ...p.buildReport,
+                logs: {
+                  yosys: bitData.logs!.yosys.length ? bitData.logs!.yosys : p.buildReport.logs.yosys,
+                  nextpnr: bitData.logs!.nextpnr.length ? bitData.logs!.nextpnr : p.buildReport.logs.nextpnr,
+                  ecppack: bitData.logs!.ecppack.length ? bitData.logs!.ecppack : p.buildReport.logs.ecppack,
+                  openFPGALoader: p.buildReport.logs.openFPGALoader,
+                },
+                bitstreamBytes: bitData.metrics?.bitstreamBytes || p.buildReport.bitstreamBytes,
+                stageStates: {
+                  ...deriveStageStates(p.buildReport),
+                  synthesis: 'success',
+                  pnr: 'success',
+                  bitstream: bitData.success ? 'success' : 'error',
+                },
+              },
+            }));
+            if (!bitData.success) {
+              setRunningStage(null);
+              return;
+            }
+          }
+        }
+
         const res = await fetch('/api/toolchain/flash', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -863,12 +859,16 @@ export default function App() {
             ...p,
             buildReport: {
               ...p.buildReport,
+              stageStates: {
+                ...deriveStageStates(p.buildReport),
+                flash: data.success ? 'success' : 'error',
+              },
               hardwareHints: data.hints || [],
               logs: { ...p.buildReport.logs, openFPGALoader: data.logs || [] },
             },
-          }), data.success ? 'Hardware flash complete.' : 'Hardware flash failed — inspect hints in Timing & Logs.');
+          }), data.success ? 'Hardware flash complete.' : 'Hardware flash failed — inspect Flash Log.');
           await refreshBuildJobs(activeProject.id);
-          setActiveView('timing-logs');
+          setRunningStage(null);
           return;
         }
         if (data.error) {
@@ -876,21 +876,358 @@ export default function App() {
             ...p,
             buildReport: {
               ...p.buildReport,
+              stageStates: {
+                ...deriveStageStates(p.buildReport),
+                flash: 'error',
+              },
               hardwareHints: data.hints || [
                 { code: 'flash_precondition', severity: 'error', title: 'Flash Precondition Failed', detail: data.error! },
               ],
+              logs: { ...p.buildReport.logs, openFPGALoader: [`[ERROR] ${data.error}`] },
             },
           }), data.error);
-          setActiveView('timing-logs');
+          setRunningStage(null);
           return;
         }
       } catch {
-        // Fall back to Bridge Modal
+        setRunningStage(null);
       }
     }
 
-    setConsoleMsg('Local Bridge not connected — opening Bridge setup to run openFPGALoader.');
+    updateActiveProject((p) => ({
+      ...p,
+      buildReport: {
+        ...p.buildReport,
+        logs: {
+          ...p.buildReport.logs,
+          openFPGALoader: [
+            '[INFO] Local Bridge (ws://127.0.0.1:8765) is not connected and Host openFPGALoader was not found.',
+            `[INFO] CLI Command for ${activeProject.filename}: openFPGALoader -b colorlight-5a-75e ${flashOptions.mode === 'flash' ? '-f ' : ''}design.bit`,
+            '[INFO] Connect Local Bridge in the modal to flash directly over JTAG.',
+          ],
+        },
+      },
+    }), 'Local Bridge not connected — opening Bridge setup to run openFPGALoader.');
     setBridgeModalOpen(true);
+  };
+
+  const handleRunStage = async (stage: PipelineStageId) => {
+    if (stage === 'flash') {
+      await handleFlash();
+      return;
+    }
+
+    setRunningStage(stage);
+    setCanvasDockTab(stage);
+    const stageLabels: Record<'synthesis' | 'pnr' | 'bitstream', string> = {
+      synthesis: 'Synthesis (Yosys)',
+      pnr: 'Place & Route (nextpnr-ecp5)',
+      bitstream: 'Generate Bitstream (ecppack)',
+    };
+    setConsoleMsg(`Running ${stageLabels[stage]} for ${activeProject.filename}...`);
+
+    const preflight = verifyProjectPreflight(activeProject, customIpBlocks);
+    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+    if (!preflight.passed) {
+      const errCount = preflight.diagnostics.filter((d) => d.severity === 'error').length;
+      const errLogs: FpgaProject['buildReport']['logs'] = {
+        yosys: preflight.yosysLines,
+        nextpnr: stage === 'synthesis' ? [] : preflight.nextpnrLines,
+        ecppack:
+          stage === 'bitstream'
+            ? ['[ERROR] Bitstream generation skipped because RTL/LPF Pre-Flight reported errors.']
+            : [],
+        openFPGALoader: [],
+      };
+      const prevStates = deriveStageStates(activeProject.buildReport);
+      const nextStates: Record<PipelineStageId, PipelineStageStatus> = {
+        synthesis: stage === 'synthesis' ? 'error' : preflight.yosysLines.some((l) => l.includes('[ERROR]')) ? 'error' : prevStates.synthesis,
+        pnr: stage === 'synthesis' ? 'idle' : stage === 'pnr' || stage === 'bitstream' ? 'error' : prevStates.pnr,
+        bitstream: stage === 'bitstream' ? 'error' : 'idle',
+        flash: 'idle',
+      };
+      updateActiveProject(
+        (p) => ({
+          ...p,
+          buildReport: {
+            ...p.buildReport,
+            status: 'error',
+            runner: 'preflight',
+            lastRunAt: nowStr,
+            stageStates: nextStates,
+            targetFreqMhz: preflight.targetFreqMhz,
+            achievedFreqMhz: 0,
+            lutsUsed: preflight.estimatedLuts,
+            ebrUsed: preflight.estimatedEbrs,
+            pllUsed: preflight.estimatedPlls,
+            wnsNs: 0,
+            tnsNs: 0,
+            bitstreamBytes: 0,
+            criticalPaths: [],
+            diagnostics: preflight.diagnostics,
+            logs: errLogs,
+          },
+        }),
+        `${stageLabels[stage]} failed with ${errCount} Pre-Flight error(s).`
+      );
+      await recordBuildJob(activeProject.id, {
+        action: stage,
+        runner: 'preflight',
+        status: 'error',
+        targetFreqMhz: preflight.targetFreqMhz,
+        achievedFreqMhz: null,
+        lutsUsed: preflight.estimatedLuts,
+        ebrUsed: preflight.estimatedEbrs,
+        pllUsed: preflight.estimatedPlls,
+        wnsNs: null,
+        tnsNs: null,
+        bitstreamBytes: null,
+        logs: errLogs,
+      });
+      setRunningStage(null);
+      if (activeView !== 'canvas') setActiveView('timing-logs');
+      return;
+    }
+
+    const board = COLORLIGHT_BOARDS[activeProject.boardRevision];
+
+    // Path A: Local Bridge WebSocket connected on workstation
+    if (bridge.connected && wsRef.current?.readyState === WebSocket.OPEN) {
+      bridgeLogsBufferRef.current = { yosys: [], nextpnr: [], ecppack: [], openFPGALoader: [] };
+      pendingBridgeContextRef.current = {
+        projectId: activeProject.id,
+        targetFreqMhz: preflight.targetFreqMhz,
+        diagnostics: preflight.diagnostics,
+      };
+      updateActiveProject(
+        (p) => {
+          const curStates = deriveStageStates(p.buildReport);
+          return {
+            ...p,
+            buildReport: {
+              ...p.buildReport,
+              status: 'running',
+              runner: 'local-bridge',
+              stageStates: {
+                synthesis: stage === 'synthesis' ? 'running' : curStates.synthesis,
+                pnr: stage === 'pnr' ? 'running' : stage === 'synthesis' ? 'idle' : curStates.pnr,
+                bitstream: stage === 'bitstream' ? 'running' : 'idle',
+                flash: 'idle',
+              },
+              diagnostics: preflight.diagnostics,
+              logs: {
+                yosys: stage === 'synthesis' ? [] : p.buildReport.logs.yosys,
+                nextpnr: stage === 'pnr' ? [] : stage === 'synthesis' ? [] : p.buildReport.logs.nextpnr,
+                ecppack: stage === 'bitstream' ? [] : [],
+                openFPGALoader: stage === 'bitstream' ? [] : p.buildReport.logs.openFPGALoader,
+              },
+            },
+          };
+        },
+        `Streaming ${stageLabels[stage]} over Local Bridge...`
+      );
+      wsRef.current.send(
+        JSON.stringify({
+          action: stage,
+          projectId: activeProject.id,
+          package: board.package,
+          speedGrade: board.speedGrade,
+          freq: preflight.targetFreqMhz,
+          files: preflight.generatedFiles,
+        })
+      );
+      return;
+    }
+
+    // Path B: Server Host Toolchain available
+    if (bridge.hostToolchainAvailable) {
+      try {
+        await ensureProjectPersisted(activeProject);
+        const res = await fetch('/api/toolchain/stage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            stage,
+            projectId: activeProject.id,
+            freq: preflight.targetFreqMhz,
+            pkg: board.package,
+            speedGrade: board.speedGrade,
+            files: preflight.generatedFiles,
+          }),
+        });
+        const data = (await res.json()) as {
+          success?: boolean;
+          error?: string;
+          hints?: DiagnosticHint[];
+          metrics?: ReturnType<typeof parseToolchainLogs>;
+          logs?: FpgaProject['buildReport']['logs'];
+        };
+        if (res.ok && data.metrics && data.logs) {
+          updateActiveProject(
+            (p) => {
+              const prevStates = deriveStageStates(p.buildReport);
+              const mergedLogs: FpgaProject['buildReport']['logs'] = {
+                yosys: data.logs!.yosys.length > 0 ? data.logs!.yosys : p.buildReport.logs.yosys,
+                nextpnr:
+                  stage === 'synthesis'
+                    ? []
+                    : data.logs!.nextpnr.length > 0
+                    ? data.logs!.nextpnr
+                    : p.buildReport.logs.nextpnr,
+                ecppack:
+                  stage === 'synthesis' || stage === 'pnr'
+                    ? []
+                    : data.logs!.ecppack.length > 0
+                    ? data.logs!.ecppack
+                    : p.buildReport.logs.ecppack,
+                openFPGALoader:
+                  data.logs!.openFPGALoader.length > 0
+                    ? data.logs!.openFPGALoader
+                    : p.buildReport.logs.openFPGALoader,
+              };
+              const nextStates: Record<PipelineStageId, PipelineStageStatus> = {
+                synthesis:
+                  stage === 'synthesis'
+                    ? data.success
+                      ? 'success'
+                      : 'error'
+                    : data.logs!.yosys.length > 0
+                    ? data.success || data.logs!.nextpnr.length > 0
+                      ? 'success'
+                      : 'error'
+                    : prevStates.synthesis,
+                pnr:
+                  stage === 'synthesis'
+                    ? 'idle'
+                    : stage === 'pnr'
+                    ? data.success
+                      ? 'success'
+                      : 'error'
+                    : data.logs!.nextpnr.length > 0 || data.success
+                    ? 'success'
+                    : prevStates.pnr,
+                bitstream:
+                  stage === 'synthesis' || stage === 'pnr'
+                    ? 'idle'
+                    : data.success
+                    ? 'success'
+                    : 'error',
+                flash: stage === 'synthesis' || stage === 'pnr' ? 'idle' : prevStates.flash,
+              };
+              return {
+                ...p,
+                buildReport: {
+                  ...p.buildReport,
+                  status: data.success ? 'success' : 'error',
+                  runner: 'host-toolchain',
+                  lastRunAt: nowStr,
+                  stageStates: nextStates,
+                  targetFreqMhz: preflight.targetFreqMhz,
+                  achievedFreqMhz: stage === 'synthesis' ? 0 : data.metrics!.achievedFreqMhz,
+                  lutsUsed: data.metrics!.lutsUsed || p.buildReport.lutsUsed,
+                  ebrUsed: data.metrics!.ebrUsed,
+                  pllUsed: data.metrics!.pllUsed,
+                  wnsNs: stage === 'synthesis' ? 0 : data.metrics!.wnsNs,
+                  tnsNs: stage === 'synthesis' ? 0 : data.metrics!.tnsNs,
+                  bitstreamBytes: stage === 'bitstream' ? data.metrics!.bitstreamBytes : 0,
+                  criticalPaths: stage === 'synthesis' ? [] : data.metrics!.criticalPaths,
+                  diagnostics: preflight.diagnostics,
+                  hardwareHints: data.hints || [],
+                  logs: mergedLogs,
+                },
+              };
+            },
+            data.success
+              ? `${stageLabels[stage]} succeeded on Host Toolchain.`
+              : `${stageLabels[stage]} failed — check stage logs.`
+          );
+          await refreshBuildJobs(activeProject.id);
+          setRunningStage(null);
+          return;
+        }
+      } catch {
+        // Fall through to honest pre-flight report
+      }
+    }
+
+    // Path C: Honest Browser Pre-Flight Mode per stage
+    const existingLogs = activeProject.buildReport.logs;
+    const prevStates = deriveStageStates(activeProject.buildReport);
+
+    const preflightLogs: FpgaProject['buildReport']['logs'] = {
+      yosys: preflight.yosysLines,
+      nextpnr: stage === 'synthesis' ? [] : preflight.nextpnrLines,
+      ecppack:
+        stage === 'bitstream'
+          ? [
+              `[PRE-FLIGHT] RTL & LPF verified cleanly for ${activeProject.filename} (${activeProject.boardRevision}).`,
+              '[INFO] Binary design.bit packing requires OSS CAD Suite (ecppack) on Host or Local Bridge (ws://127.0.0.1:8765).',
+              '[INFO] CLI equivalent: ecppack --compress --freq 62.0 design.config design.bit',
+              '[INFO] Or click Export ZIP and run "make design.bit" locally.',
+            ]
+          : stage === 'pnr' || stage === 'synthesis'
+          ? []
+          : existingLogs.ecppack,
+      openFPGALoader:
+        stage === 'synthesis' || stage === 'pnr'
+          ? existingLogs.openFPGALoader
+          : [
+              `[INFO] After generating design.bit, click Flash or run: openFPGALoader -c ft2232 --fpga-part LFE5U-25F-6BG256C --freq 100000 design.bit`,
+            ],
+    };
+
+    const nextStageStates: Record<PipelineStageId, PipelineStageStatus> = {
+      synthesis: 'preflight',
+      pnr: stage === 'synthesis' ? 'idle' : 'preflight',
+      bitstream: stage === 'bitstream' ? 'preflight' : 'idle',
+      flash: stage === 'synthesis' || stage === 'pnr' ? 'idle' : prevStates.flash,
+    };
+
+    updateActiveProject(
+      (p) => ({
+        ...p,
+        buildReport: {
+          ...p.buildReport,
+          status: 'success',
+          runner: 'preflight',
+          lastRunAt: nowStr,
+          stageStates: nextStageStates,
+          targetFreqMhz: preflight.targetFreqMhz,
+          achievedFreqMhz: 0,
+          lutsUsed: preflight.estimatedLuts,
+          ebrUsed: preflight.estimatedEbrs,
+          pllUsed: preflight.estimatedPlls,
+          wnsNs: 0,
+          tnsNs: 0,
+          bitstreamBytes: 0,
+          criticalPaths: [],
+          diagnostics: preflight.diagnostics,
+          hardwareHints: bridge.doctor?.hints || [],
+          logs: preflightLogs,
+        },
+      }),
+      stage === 'bitstream'
+        ? 'Pre-Flight Bitstream Check OK. Connect Local Bridge or Export ZIP + make to emit design.bit.'
+        : `${stageLabels[stage]} Pre-Flight PASS (${preflight.estimatedLuts} est. LUTs).`
+    );
+
+    await recordBuildJob(activeProject.id, {
+      action: stage,
+      runner: 'preflight',
+      status: 'success',
+      targetFreqMhz: preflight.targetFreqMhz,
+      achievedFreqMhz: null,
+      lutsUsed: preflight.estimatedLuts,
+      ebrUsed: preflight.estimatedEbrs,
+      pllUsed: preflight.estimatedPlls,
+      wnsNs: null,
+      tnsNs: null,
+      bitstreamBytes: null,
+      logs: preflightLogs,
+    });
+
+    setRunningStage(null);
   };
 
   const handleSaveCustomIp = async (block: IpBlockDefinition) => {
@@ -1139,18 +1476,18 @@ export default function App() {
         {/* Right Content Column */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
           {activeView !== 'projects' && (
-            <div className="h-[44px] bg-[#F4F6F7] border-b border-[#DCE0E4] px-4 flex items-center justify-between gap-3 shrink-0 overflow-x-auto">
-              <div className="flex items-center gap-3 min-w-0">
-                <span className="text-[13px] font-medium text-slate-700 whitespace-nowrap truncate">
+            <div className="h-[46px] bg-[#F4F6F7] border-b border-[#DCE0E4] px-3 flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-[12.5px] font-medium text-slate-700 whitespace-nowrap truncate">
                   {breadcrumbText}
                 </span>
-                <span className="hidden xl:inline-block text-[11.5px] font-mono text-slate-700 bg-white border border-[#DCE0E4] rounded px-2 py-0.5 whitespace-nowrap">
+                <span className="hidden 2xl:inline-block text-[11px] font-mono text-slate-700 bg-white border border-[#DCE0E4] rounded px-2 py-0.5 whitespace-nowrap">
                   {activeProject.filename} ({activeProject.boardRevision})
                 </span>
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                <span className="hidden lg:inline-block font-mono text-[11.5px] text-slate-600 bg-white border border-[#DCE0E4] rounded px-2.5 py-1 tabular-nums whitespace-nowrap">
+                <span className="hidden xl:inline-block font-mono text-[11px] text-slate-600 bg-white border border-[#DCE0E4] rounded px-2 py-1 tabular-nums whitespace-nowrap">
                   {toolbarMetricsText}
                 </span>
 
@@ -1166,37 +1503,81 @@ export default function App() {
                     }`}
                   />
                   {bridge.connected
-                    ? 'Local Bridge: Connected'
+                    ? 'Bridge: Connected'
                     : bridge.hostToolchainAvailable
-                    ? 'Toolchain: Host Ready'
-                    : 'Local Bridge: Pre-Flight'}
+                    ? 'Toolchain: Host'
+                    : 'Bridge: Pre-Flight'}
                 </button>
 
-                <button
-                  onClick={handleVerifyYosys}
-                  disabled={verifying}
-                  className="inline-flex items-center gap-1.5 rounded bg-[#00979D] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#007F85] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                {/* Vivado-Style 4-Stage FPGA Flow Timeline */}
+                <div
+                  role="group"
+                  aria-label="FPGA Build & Flash Pipeline"
+                  className="inline-flex items-center rounded-md border border-[#DCE0E4] bg-white p-0.5 shadow-2xs shrink-0"
                 >
-                  <Check className="w-3.5 h-3.5" />
-                  {verifying
-                    ? 'Building...'
-                    : bridge.connected || bridge.hostToolchainAvailable
-                    ? 'Build (Yosys/P&R)'
-                    : 'Verify (Pre-Flight)'}
-                </button>
+                  {PIPELINE_STAGES.map((stageItem, idx) => {
+                    const stageStates = deriveStageStates(activeProject.buildReport);
+                    const status =
+                      runningStage === stageItem.id ? 'running' : stageStates[stageItem.id];
+                    const isBusy = runningStage !== null;
 
-                <button
-                  onClick={handleFlash}
-                  className="inline-flex items-center gap-1.5 rounded border border-[#DCE0E4] bg-white px-2.5 py-1.5 text-[12px] font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Upload className="w-3.5 h-3.5 text-slate-600" />
-                  Flash
-                </button>
+                    const btnStyles = (() => {
+                      if (status === 'running') {
+                        return 'bg-[#00979D] text-white border-[#008287] shadow-xs';
+                      }
+                      if (status === 'success') {
+                        return 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100';
+                      }
+                      if (status === 'preflight') {
+                        return 'bg-[#00979D]/10 text-[#007B80] border-[#00979D]/30 hover:bg-[#00979D]/20';
+                      }
+                      if (status === 'error') {
+                        return 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100';
+                      }
+                      if (stageItem.id === 'synthesis') {
+                        return 'bg-slate-50 text-slate-800 border-slate-200 hover:border-[#00979D]/50 hover:text-[#007B80]';
+                      }
+                      return 'bg-white text-slate-700 border-transparent hover:bg-slate-50 hover:text-[#007B80]';
+                    })();
+
+                    return (
+                      <React.Fragment key={stageItem.id}>
+                        {idx > 0 && (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400 mx-0.5 shrink-0" />
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleRunStage(stageItem.id)}
+                          disabled={isBusy}
+                          title={`${stageItem.step}. ${stageItem.label} — ${stageItem.tool}`}
+                          className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-[11.5px] font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${btnStyles}`}
+                        >
+                          {status === 'running' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          ) : status === 'success' ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          ) : status === 'preflight' ? (
+                            <Check className="w-3.5 h-3.5 text-[#00979D] shrink-0" />
+                          ) : status === 'error' ? (
+                            <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                          ) : stageItem.id === 'flash' ? (
+                            <Upload className="w-3 h-3 text-slate-500 shrink-0" />
+                          ) : (
+                            <span className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-slate-200/80 text-[9.5px] font-bold text-slate-600 shrink-0">
+                              {stageItem.step}
+                            </span>
+                          )}
+                          <span>{stageItem.label}</span>
+                        </button>
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
 
                 <button
                   onClick={() => downloadProjectZip(activeProject, customIpBlocks)}
                   title="Export Verilog + LPF + Makefile + .ice ZIP bundle"
-                  className="inline-flex items-center gap-1 rounded border border-[#DCE0E4] bg-white px-2.5 py-1.5 text-[12px] font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1 rounded border border-[#DCE0E4] bg-white px-2.5 py-1 text-[11.5px] font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
                 >
                   <Archive className="w-3.5 h-3.5 text-slate-600" />
                   Export ZIP
@@ -1230,6 +1611,11 @@ export default function App() {
                 customIpBlocks={customIpBlocks}
                 onSaveCustomIp={handleSaveCustomIp}
                 onUpdateProject={updateActiveProject}
+                activeDockTab={canvasDockTab}
+                onChangeDockTab={setCanvasDockTab}
+                stageStates={deriveStageStates(activeProject.buildReport)}
+                runningStage={runningStage}
+                onRunStage={handleRunStage}
               />
             )}
 

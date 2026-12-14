@@ -1126,6 +1126,253 @@ export function createApp(repo: Ecp5Repository): Express {
     res.json({ success, metrics: parsed, logs, job: isEphemeral ? undefined : job, hints: [] });
   });
 
+  app.post('/api/toolchain/stage', async (req: Request, res: Response) => {
+    const { stage, projectId, freq, pkg, speedGrade, files, ephemeral } = (req.body || {}) as {
+      stage?: string;
+      projectId?: string;
+      freq?: number;
+      pkg?: string;
+      speedGrade?: string;
+      files?: Record<string, string>;
+      ephemeral?: boolean;
+    };
+
+    if (stage !== 'synthesis' && stage !== 'pnr' && stage !== 'bitstream') {
+      res.status(400).json({ error: "stage must be 'synthesis', 'pnr', or 'bitstream'." });
+      return;
+    }
+
+    if (!projectId || typeof projectId !== 'string') {
+      res.status(400).json({ error: 'projectId is required.' });
+      return;
+    }
+
+    const isEphemeral = Boolean(ephemeral);
+    if (!isEphemeral && !repo.getProjectById(projectId)) {
+      res.status(404).json({
+        error: `Project '${projectId}' was not found in SQLite. Save project first or pass ephemeral: true.`,
+      });
+      return;
+    }
+
+    const ctx = resolveToolchainContext();
+    const yosysProbe = await probeBinaryVersion('yosys', ['-V'], ctx);
+    const nextpnrProbe =
+      stage === 'pnr' || stage === 'bitstream'
+        ? await probeBinaryVersion('nextpnr-ecp5', ['--version'], ctx)
+        : null;
+    const ecppackProbe =
+      stage === 'bitstream'
+        ? await probeBinaryVersion('ecppack', ['--version'], ctx)
+        : null;
+
+    const missingDetails = [
+      !yosysProbe.version ? `yosys (${yosysProbe.binPath}: ${yosysProbe.error || 'missing'})` : null,
+      nextpnrProbe && !nextpnrProbe.version
+        ? `nextpnr-ecp5 (${nextpnrProbe.binPath}: ${nextpnrProbe.error || 'missing'})`
+        : null,
+      ecppackProbe && !ecppackProbe.version
+        ? `ecppack (${ecppackProbe.binPath}: ${ecppackProbe.error || 'missing'})`
+        : null,
+    ].filter((x): x is string => Boolean(x));
+
+    if (missingDetails.length > 0) {
+      const msg = missingDetails.join('; ');
+      res.status(503).json({
+        error: `Host binaries not ready in cwd=${process.cwd()}: ${msg}. Connect Local Bridge (ws://127.0.0.1:8765) or place OSS CAD Suite in ./tools/oss-cad-suite.`,
+        hints: [
+          {
+            code: 'toolchain_missing',
+            severity: 'error',
+            title: 'Toolchain Binaries Unavailable',
+            detail: msg,
+          },
+        ],
+      });
+      return;
+    }
+
+    const safeProjId = sanitizeSlug(projectId, 'proj');
+    const workDir = path.join(HOST_WORKSPACE_ROOT, safeProjId);
+    fs.mkdirSync(workDir, { recursive: true });
+    const ipDir = path.join(workDir, 'ip');
+
+    let rtlChanged = false;
+    let lpfChanged = false;
+
+    if (files && typeof files === 'object') {
+      if (typeof files['top.v'] !== 'string') {
+        res.status(400).json({ error: 'files bundle must include top.v when provided.' });
+        return;
+      }
+
+      // Detect whether RTL or LPF changed compared to existing workspace files
+      const prevTop = fs.existsSync(path.join(workDir, 'top.v'))
+        ? fs.readFileSync(path.join(workDir, 'top.v'), 'utf8')
+        : null;
+      const prevLpf = fs.existsSync(path.join(workDir, 'colorlight_5a75e.lpf'))
+        ? fs.readFileSync(path.join(workDir, 'colorlight_5a75e.lpf'), 'utf8')
+        : null;
+      const prevIpMap = new Map<string, string>();
+      if (fs.existsSync(ipDir)) {
+        for (const f of fs.readdirSync(ipDir)) {
+          prevIpMap.set(`ip/${f}`, fs.readFileSync(path.join(ipDir, f), 'utf8'));
+        }
+      }
+
+      const nextIpEntries = Object.entries(files).filter(([rel]) => rel.startsWith('ip/'));
+      if (prevTop !== files['top.v'] || nextIpEntries.length !== prevIpMap.size) {
+        rtlChanged = true;
+      } else {
+        for (const [rel, content] of nextIpEntries) {
+          if (prevIpMap.get(rel) !== content) {
+            rtlChanged = true;
+            break;
+          }
+        }
+      }
+      if (typeof files['colorlight_5a75e.lpf'] === 'string' && prevLpf !== files['colorlight_5a75e.lpf']) {
+        lpfChanged = true;
+      }
+
+      if (fs.existsSync(ipDir)) fs.rmSync(ipDir, { recursive: true, force: true });
+      for (const [rel, content] of Object.entries(files)) {
+        if (typeof content !== 'string') continue;
+        const target = resolveConfinedPath(workDir, rel);
+        if (!target) {
+          res.status(400).json({ error: `Invalid file path '${rel}'.` });
+          return;
+        }
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, content, 'utf8');
+      }
+    } else if (!fs.existsSync(path.join(workDir, 'top.v'))) {
+      res.status(400).json({ error: 'files bundle (including top.v) is required on initial stage run.' });
+      return;
+    }
+
+    const ipFiles = fs.existsSync(ipDir)
+      ? fs
+          .readdirSync(ipDir)
+          .filter((f) => f.endsWith('.v'))
+          .map((f) => `ip/${f}`)
+      : [];
+    const targetFreqRaw = Number(freq);
+    const targetFreq = Number.isFinite(targetFreqRaw) && targetFreqRaw >= 1 && targetFreqRaw <= 400 ? targetFreqRaw : 50;
+    const safePkg = /^[A-Za-z0-9_-]{1,24}$/.test(pkg || '') ? String(pkg) : 'CABGA256';
+    const safeSpeed = String(speedGrade || '6').replace(/[^0-9]/g, '') || '6';
+
+    const jsonFile = path.join(workDir, 'design.json');
+    const cfgFile = path.join(workDir, 'design.config');
+    const bitFile = path.join(workDir, 'design.bit');
+
+    let yosysLines: string[] = [];
+    let nextpnrLines: string[] = [];
+    let ecppackLines: string[] = [];
+    let loaderReadyLines: string[] = [];
+    let bitstreamBytes = 0;
+    let success = true;
+    const ranStages: Array<'synthesis' | 'pnr' | 'bitstream'> = [];
+
+    // Step 1: Synthesis (always on 'synthesis', or if design.json missing / RTL modified)
+    if (stage === 'synthesis' || rtlChanged || !fs.existsSync(jsonFile)) {
+      ranStages.push('synthesis');
+      const yosysRes = await runHostCommand(
+        'yosys',
+        ['-p', `read_verilog top.v ${ipFiles.join(' ')}; synth_ecp5 -top top -json design.json`],
+        workDir,
+        ctx
+      );
+      yosysLines = [`[CMD] yosys -p "read_verilog top.v ${ipFiles.join(' ')}; synth_ecp5 -top top -json design.json"`, ...yosysRes.lines];
+      success = yosysRes.code === 0;
+      if (rtlChanged) {
+        if (fs.existsSync(cfgFile)) fs.rmSync(cfgFile, { force: true });
+        if (fs.existsSync(bitFile)) fs.rmSync(bitFile, { force: true });
+      }
+    }
+
+    // Step 2: Place & Route
+    if (success && (stage === 'pnr' || (stage === 'bitstream' && (rtlChanged || lpfChanged || !fs.existsSync(cfgFile))))) {
+      ranStages.push('pnr');
+      const pnrArgs = [
+        '--25k',
+        '--package',
+        safePkg,
+        '--speed',
+        safeSpeed,
+        '--json',
+        'design.json',
+        '--lpf',
+        'colorlight_5a75e.lpf',
+        '--textcfg',
+        'design.config',
+        '--freq',
+        String(targetFreq),
+      ];
+      const nextRes = await runHostCommand('nextpnr-ecp5', pnrArgs, workDir, ctx);
+      nextpnrLines = [`[CMD] nextpnr-ecp5 ${pnrArgs.join(' ')}`, ...nextRes.lines];
+      success = nextRes.code === 0;
+      if (fs.existsSync(bitFile)) fs.rmSync(bitFile, { force: true });
+    }
+
+    // Step 3: Generate Bitstream
+    if (success && stage === 'bitstream') {
+      ranStages.push('bitstream');
+      const packArgs = ['--compress', '--freq', '62.0', 'design.config', 'design.bit'];
+      const packRes = await runHostCommand('ecppack', packArgs, workDir, ctx);
+      ecppackLines = [
+        `[CMD] ecppack ${packArgs.join(' ')}`,
+        ...(packRes.lines.length > 0 ? packRes.lines : [`[INFO] ecppack finished (code ${packRes.code}).`]),
+      ];
+      success = packRes.code === 0;
+      if (success && fs.existsSync(bitFile)) {
+        bitstreamBytes = fs.statSync(bitFile).size;
+        const usbBoards = await probeBoardsAndUsb(ctx);
+        const { commandPreview } = buildColorlightFlashArgs({
+          mode: 'sram',
+          cable: 'auto',
+          freqHz: 100000,
+          boardsSupport: usbBoards.boardsSupport,
+        });
+        loaderReadyLines = [
+          `[INFO] Bitstream ready (${bitstreamBytes.toLocaleString()} bytes) at design.bit.`,
+          `[INFO] Click Flash in the toolbar or run: ${commandPreview}`,
+        ];
+      }
+    }
+
+    const parsed = parseToolchainLogs(yosysLines, nextpnrLines, bitstreamBytes, targetFreq);
+    const logs = {
+      yosys: yosysLines,
+      nextpnr: nextpnrLines,
+      ecppack: ecppackLines,
+      openFPGALoader: loaderReadyLines,
+    };
+
+    const job: BuildJobRecord = {
+      id: `job_${Date.now()}`,
+      projectId,
+      action: stage,
+      runner: 'host-toolchain',
+      status: success ? 'success' : 'error',
+      targetFreqMhz: targetFreq,
+      achievedFreqMhz: parsed.achievedFreqMhz || null,
+      lutsUsed: parsed.lutsUsed,
+      ebrUsed: parsed.ebrUsed,
+      pllUsed: parsed.pllUsed,
+      wnsNs: parsed.wnsNs,
+      tnsNs: parsed.tnsNs,
+      bitstreamBytes,
+      logs,
+      createdAt: new Date().toISOString(),
+    };
+    if (!isEphemeral) {
+      repo.insertBuildJob(job);
+    }
+
+    res.json({ success, stage, ranStages, metrics: parsed, logs, job: isEphemeral ? undefined : job, hints: [] });
+  });
+
   app.post('/api/toolchain/flash', async (req: Request, res: Response) => {
     const ctx = resolveToolchainContext();
     const loaderProbe = await probeBinaryVersion('openFPGALoader', ['--version'], ctx);

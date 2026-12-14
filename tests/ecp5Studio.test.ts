@@ -958,5 +958,135 @@ describe('Toolchain Diagnostics, Verilog Compatibility & DB FK Protection', () =
     });
     expect([404, 503]).toContain(verifyRes.status);
   });
+
+  it('matches q3k/chubby75 hardware_V6.0.md and hardware_V7.1.md port pinouts 1:1', async () => {
+    const { COLORLIGHT_BOARDS } = await import('../src/data/boards');
+    const v6 = COLORLIGHT_BOARDS['v6.0'];
+    expect(v6.oscPin).toBe('P6');
+    expect(v6.led1Pin).toBe('T6');
+    expect(v6.key1Pin).toBe('R7');
+    expect(v6.phyModel).toContain('RTL8211FD');
+    expect(v6.jtagPins.map((j) => `${j.header}:${j.signal}`)).toEqual([
+      'J27:TCK',
+      'J31:TMS',
+      'J32:TDI',
+      'J30:TDO',
+      'J33:3.3V',
+      'J34:GND',
+    ]);
+
+    // Check J1..J16 edge headers against hardware_V6.0.md
+    const v6ById = Object.fromEntries(v6.hub75Headers.map((h) => [h.id, h.pins]));
+    expect(v6ById.J1).toEqual({
+      r0: 'C4', g0: 'D4', b0: 'E4', r1: 'D3', g1: 'E3', b1: 'F4',
+      a: 'N5', b: 'N3', c: 'P3', d: 'P4', e: 'N4', clk: 'M3', lat: 'N1', oe: 'M4',
+    });
+    expect(v6ById.J8).toEqual({
+      r0: 'P7', g0: 'M7', b0: 'P8', r1: 'R8', g1: 'M8', b1: 'M9',
+      a: 'N5', b: 'N3', c: 'P3', d: 'P4', e: 'N4', clk: 'M3', lat: 'N1', oe: 'M4',
+    });
+    expect(v6ById.J9).toEqual({
+      r0: 'P11', g0: 'N11', b0: 'M11', r1: 'T13', g1: 'R12', b1: 'R13',
+      a: 'N5', b: 'N3', c: 'P3', d: 'P4', e: 'N4', clk: 'M3', lat: 'N1', oe: 'M4',
+    });
+    expect(v6ById.J16).toEqual({
+      r0: 'G14', g0: 'G13', b0: 'F12', r1: 'F13', g1: 'F14', b1: 'E14',
+      a: 'N5', b: 'N3', c: 'P3', d: 'P4', e: 'N4', clk: 'M3', lat: 'N1', oe: 'M4',
+    });
+
+    // Check v7.1 differences against hardware_V7.1.md
+    const v7 = COLORLIGHT_BOARDS['v7.1'];
+    expect(v7.led1Pin).toBe('P11');
+    expect(v7.key1Pin).toBe('M13');
+    expect(v7.phyModel).toContain('B50612D');
+    const v7ById = Object.fromEntries(v7.hub75Headers.map((h) => [h.id, h.pins]));
+    expect(v7ById.J1).toEqual({
+      r0: 'F3', g0: 'F1', b0: 'G3', r1: 'G2', g1: 'H3', b1: 'H5',
+      a: 'L2', b: 'K1', c: 'J5', d: 'K2', e: 'F15', clk: 'B16', lat: 'J14', oe: 'F12',
+    });
+    expect(v7ById.J16).toEqual({
+      r0: 'G13', g0: 'G12', b0: 'E15', r1: 'F14', g1: 'F13', b1: 'C13',
+      a: 'L2', b: 'K1', c: 'J5', d: 'K2', e: 'F15', clk: 'B16', lat: 'J14', oe: 'F12',
+    });
+  });
+
+  it('validates /api/toolchain/stage inputs and persists per-stage build jobs (synthesis, pnr, bitstream)', async () => {
+    const handle = createDatabase(':memory:');
+    closeDb = handle.close;
+    const repo = createRepository(handle);
+    const app = createApp(repo);
+    server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // Reject unsupported stage name
+    const badStageRes = await fetch(`${baseUrl}/api/toolchain/stage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stage: 'invalid_stage', projectId: INITIAL_PROJECTS[0].id }),
+    });
+    expect(badStageRes.status).toBe(400);
+
+    // Reject non-existent project cleanly
+    const missingProjRes = await fetch(`${baseUrl}/api/toolchain/stage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stage: 'synthesis',
+        projectId: 'non_existent_proj_999',
+        files: { 'top.v': 'module top(); endmodule' },
+      }),
+    });
+    expect(missingProjRes.status).toBe(404);
+
+    // Valid stage request returns 200 (toolchain installed) or 503 (toolchain missing)
+    const bundle = buildProjectSourceBundle(INITIAL_PROJECTS[0]);
+    for (const stage of ['synthesis', 'pnr', 'bitstream'] as const) {
+      const stageRes = await fetch(`${baseUrl}/api/toolchain/stage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          stage,
+          projectId: INITIAL_PROJECTS[0].id,
+          freq: 50,
+          pkg: 'CABGA256',
+          speedGrade: '6',
+          files: bundle,
+        }),
+      });
+      expect([200, 503]).toContain(stageRes.status);
+    }
+
+    // Record per-stage build jobs in SQLite
+    for (const action of ['synthesis', 'pnr', 'bitstream'] as const) {
+      const postJob = await fetch(`${baseUrl}/api/projects/${INITIAL_PROJECTS[0].id}/builds`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action,
+          runner: 'preflight',
+          status: 'success',
+          targetFreqMhz: 50,
+          logs: {
+            yosys: action === 'synthesis' ? ['[PASS] Yosys pre-flight OK'] : [],
+            nextpnr: action === 'pnr' ? ['[PASS] LPF constraints OK'] : [],
+            ecppack: action === 'bitstream' ? ['[PRE-FLIGHT] Ready for ecppack'] : [],
+            openFPGALoader: [],
+          },
+        }),
+      });
+      expect(postJob.status).toBe(201);
+    }
+
+    const buildsRes = await fetch(`${baseUrl}/api/projects/${INITIAL_PROJECTS[0].id}/builds`);
+    const buildsJson = (await buildsRes.json()) as { builds: Array<{ action: string }> };
+    expect(buildsJson.builds.map((b) => b.action)).toEqual(
+      expect.arrayContaining(['synthesis', 'pnr', 'bitstream'])
+    );
+  });
 });
+
+
 

@@ -208,10 +208,15 @@ export interface JtagDetectResult {
   hints: DiagnosticHint[];
 }
 
+export type PipelineStageId = 'synthesis' | 'pnr' | 'bitstream' | 'flash';
+export type PipelineStageStatus = 'idle' | 'running' | 'preflight' | 'success' | 'error';
+export type CanvasDockTab = 'catalog' | PipelineStageId;
+
 export interface BuildReport {
   status: 'idle' | 'running' | 'success' | 'error';
   runner?: 'preflight' | 'local-bridge' | 'host-toolchain';
   lastRunAt?: string;
+  stageStates?: Partial<Record<PipelineStageId, PipelineStageStatus>>;
   targetFreqMhz: number;
   achievedFreqMhz: number;
   lutsUsed: number;
@@ -237,7 +242,7 @@ export interface BuildReport {
 export interface BuildJobRecord {
   id: string;
   projectId: string;
-  action: 'preflight' | 'verify' | 'flash';
+  action: 'preflight' | 'verify' | 'synthesis' | 'pnr' | 'bitstream' | 'flash';
   runner: 'preflight' | 'local-bridge' | 'host-toolchain';
   status: 'running' | 'success' | 'error';
   targetFreqMhz: number;
