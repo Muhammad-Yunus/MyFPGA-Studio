@@ -364,7 +364,7 @@ export const ColorlightBoardPinout: React.FC<ColorlightBoardPinoutProps> = ({
         >
           {/* Real Colorlight 5A-75E PCB Photograph (2496 × 1662) */}
           <image
-            href="/assets/colorlight_5a_75e_0e234fb6.webp"
+            href="/colorlight_5a_75e_0e234fb6.webp"
             x={0}
             y={PCB_Y}
             width={PCB_W}
