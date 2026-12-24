@@ -48,6 +48,11 @@ import { CONNECTOR_BLOCK_IDS, generateTopVerilog, downloadTextFile } from '../ut
 import { computeCompactTidyLayout } from '../utils/canvasLayout';
 import { getExpandedSubPorts, parsePortSliceId, resolvePortWithSlice } from '../utils/portSlice';
 import { parseVerilogModule } from '../utils/verilogParser';
+import {
+  NodeRect,
+  buildSimpleOrthogonalPreview,
+  routeSchematicWires,
+} from '../utils/wireRouter';
 import { HardwareSymbol } from '../components/HardwareSymbol';
 import { VerilogCodeEditor } from '../components/VerilogCodeEditor';
 import { CreateIpBlockModal } from '../components/CreateIpBlockModal';
@@ -258,440 +263,6 @@ function getPortPosition(
   }
 
   return { x: node.x + NODE_WIDTH / 2, y: basePortY + 20, direction: 'output' };
-}
-
-interface NodeRect {
-  id: string;
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-}
-
-const NODE_CLEARANCE = 12;
-
-function isPointInsideRect(x: number, y: number, r: NodeRect): boolean {
-  return x > r.x1 && x < r.x2 && y > r.y1 && y < r.y2;
-}
-
-function isSegmentClear(
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number,
-  obstacles: NodeRect[]
-): boolean {
-  if (ax === bx) {
-    const minY = Math.min(ay, by);
-    const maxY = Math.max(ay, by);
-    if (minY === maxY) return true;
-    for (const r of obstacles) {
-      if (ax > r.x1 && ax < r.x2 && maxY > r.y1 && minY < r.y2) return false;
-    }
-    return true;
-  }
-  if (ay === by) {
-    const minX = Math.min(ax, bx);
-    const maxX = Math.max(ax, bx);
-    if (minX === maxX) return true;
-    for (const r of obstacles) {
-      if (ay > r.y1 && ay < r.y2 && maxX > r.x1 && minX < r.x2) return false;
-    }
-    return true;
-  }
-  return false;
-}
-
-function simplifyOrthogonalPoints(raw: Array<[number, number]>): Array<[number, number]> {
-  const deduped: Array<[number, number]> = [];
-  for (const pt of raw) {
-    const last = deduped[deduped.length - 1];
-    if (!last || last[0] !== pt[0] || last[1] !== pt[1]) {
-      deduped.push(pt);
-    }
-  }
-  if (deduped.length <= 2) return deduped;
-  const out: Array<[number, number]> = [deduped[0]];
-  for (let i = 1; i < deduped.length - 1; i++) {
-    const [px, py] = out[out.length - 1];
-    const [cx, cy] = deduped[i];
-    const [nx, ny] = deduped[i + 1];
-    const sameX = px === cx && cx === nx;
-    const sameY = py === cy && cy === ny;
-    if (!sameX && !sameY) {
-      out.push([cx, cy]);
-    }
-  }
-  out.push(deduped[deduped.length - 1]);
-  return out;
-}
-
-function ptsToPathResult(pts: Array<[number, number]>): { d: string; pts: Array<[number, number]> } {
-  const clean = simplifyOrthogonalPoints(pts);
-  return {
-    d: clean.map(([x, y], i) => `${i === 0 ? 'M' : 'L'} ${x} ${y}`).join(' '),
-    pts: clean,
-  };
-}
-
-function runHananAStar(
-  sx: number,
-  sy: number,
-  tx: number,
-  ty: number,
-  obstacles: NodeRect[],
-  wireIdx: number,
-  spreadLanes: boolean
-): Array<[number, number]> | null {
-  const track = spreadLanes ? (wireIdx % 5) * 7 : 0;
-  const xSet = new Set<number>([sx, tx]);
-  const ySet = new Set<number>([sy, ty]);
-
-  if (tx > sx + 8) {
-    const laneShift = spreadLanes ? ((wireIdx % 5) - 2) * 8 : 0;
-    xSet.add(Math.round((sx + tx) / 2 + laneShift));
-  }
-  ySet.add(Math.round((sy + ty) / 2));
-
-  let minX = Math.min(sx, tx);
-  let maxX = Math.max(sx, tx);
-  let minY = Math.min(sy, ty);
-  let maxY = Math.max(sy, ty);
-
-  for (const r of obstacles) {
-    xSet.add(r.x1);
-    xSet.add(r.x2);
-    ySet.add(r.y1);
-    ySet.add(r.y2);
-    if (track > 0) {
-      xSet.add(r.x1 - track);
-      xSet.add(r.x2 + track);
-      ySet.add(r.y1 - track);
-      ySet.add(r.y2 + track);
-    }
-    minX = Math.min(minX, r.x1);
-    maxX = Math.max(maxX, r.x2);
-    minY = Math.min(minY, r.y1);
-    maxY = Math.max(maxY, r.y2);
-  }
-
-  xSet.add(minX - 24 - track);
-  xSet.add(maxX + 24 + track);
-  ySet.add(minY - 24 - track);
-  ySet.add(maxY + 24 + track);
-
-  // Add gap midpoints between sorted obstacle boundaries for centered corridors
-  const rawXs = Array.from(xSet).sort((a, b) => a - b);
-  for (let i = 0; i < rawXs.length - 1; i++) {
-    const gap = rawXs[i + 1] - rawXs[i];
-    if (gap >= 24) {
-      xSet.add(Math.round((rawXs[i] + rawXs[i + 1]) / 2));
-    }
-  }
-  const rawYs = Array.from(ySet).sort((a, b) => a - b);
-  for (let i = 0; i < rawYs.length - 1; i++) {
-    const gap = rawYs[i + 1] - rawYs[i];
-    if (gap >= 24) {
-      ySet.add(Math.round((rawYs[i] + rawYs[i + 1]) / 2));
-    }
-  }
-
-  const xs = Array.from(xSet).sort((a, b) => a - b);
-  const ys = Array.from(ySet).sort((a, b) => a - b);
-  const nx = xs.length;
-  const ny = ys.length;
-
-  const sxi = xs.indexOf(sx);
-  const syi = ys.indexOf(sy);
-  const txi = xs.indexOf(tx);
-  const tyi = ys.indexOf(ty);
-  if (sxi === -1 || syi === -1 || txi === -1 || tyi === -1) return null;
-
-  // State index = ((yi * nx + xi) * 2 + dir), dir: 0=horizontal, 1=vertical
-  const totalStates = nx * ny * 2;
-  const gScore = new Float64Array(totalStates);
-  gScore.fill(Infinity);
-  const parent = new Int32Array(totalStates);
-  parent.fill(-1);
-  const closed = new Uint8Array(totalStates);
-
-  const startState = (syi * nx + sxi) * 2 + 0;
-  gScore[startState] = 0;
-
-  const heap: Array<{ state: number; f: number }> = [
-    { state: startState, f: Math.abs(tx - sx) + Math.abs(ty - sy) },
-  ];
-
-  const pushHeap = (state: number, f: number) => {
-    heap.push({ state, f });
-    let idx = heap.length - 1;
-    while (idx > 0) {
-      const pIdx = (idx - 1) >> 1;
-      if (heap[pIdx].f <= heap[idx].f) break;
-      const tmp = heap[pIdx];
-      heap[pIdx] = heap[idx];
-      heap[idx] = tmp;
-      idx = pIdx;
-    }
-  };
-
-  const popHeap = (): { state: number; f: number } | undefined => {
-    const top = heap[0];
-    const last = heap.pop();
-    if (heap.length > 0 && last) {
-      heap[0] = last;
-      let idx = 0;
-      const len = heap.length;
-      while (true) {
-        let smallest = idx;
-        const l = idx * 2 + 1;
-        const r = l + 1;
-        if (l < len && heap[l].f < heap[smallest].f) smallest = l;
-        if (r < len && heap[r].f < heap[smallest].f) smallest = r;
-        if (smallest === idx) break;
-        const tmp = heap[idx];
-        heap[idx] = heap[smallest];
-        heap[smallest] = tmp;
-        idx = smallest;
-      }
-    }
-    return top;
-  };
-
-  const BEND_COST = 65;
-  let goalState = -1;
-
-  while (heap.length > 0) {
-    const cur = popHeap()!;
-    const u = cur.state;
-    if (closed[u]) continue;
-    closed[u] = 1;
-
-    const dir = u & 1;
-    const cell = u >> 1;
-    const xi = cell % nx;
-    const yi = (cell - xi) / nx;
-
-    if (xi === txi && yi === tyi) {
-      goalState = u;
-      break;
-    }
-
-    const cx = xs[xi];
-    const cy = ys[yi];
-
-    // Horizontal steps: xi - 1, xi + 1
-    for (const nxi of [xi - 1, xi + 1]) {
-      if (nxi < 0 || nxi >= nx) continue;
-      const nxp = xs[nxi];
-      if (!isSegmentClear(cx, cy, nxp, cy, obstacles)) continue;
-      const v = (yi * nx + nxi) * 2 + 0;
-      if (closed[v]) continue;
-      const stepCost = Math.abs(nxp - cx) + (dir === 1 ? BEND_COST : 0);
-      const ng = gScore[u] + stepCost;
-      if (ng < gScore[v]) {
-        gScore[v] = ng;
-        parent[v] = u;
-        const h = Math.abs(tx - nxp) + Math.abs(ty - cy);
-        pushHeap(v, ng + h);
-      }
-    }
-
-    // Vertical steps: yi - 1, yi + 1
-    for (const nyi of [yi - 1, yi + 1]) {
-      if (nyi < 0 || nyi >= ny) continue;
-      const nyp = ys[nyi];
-      if (!isSegmentClear(cx, cy, cx, nyp, obstacles)) continue;
-      const v = (nyi * nx + xi) * 2 + 1;
-      if (closed[v]) continue;
-      const turnIntoTarget = nxiEqualsTarget(xi, nyi, txi, tyi) ? BEND_COST : 0;
-      const stepCost = Math.abs(nyp - cy) + (dir === 0 ? BEND_COST : 0) + turnIntoTarget;
-      const ng = gScore[u] + stepCost;
-      if (ng < gScore[v]) {
-        gScore[v] = ng;
-        parent[v] = u;
-        const h = Math.abs(tx - cx) + Math.abs(ty - nyp);
-        pushHeap(v, ng + h);
-      }
-    }
-  }
-
-  if (goalState === -1) return null;
-
-  const pts: Array<[number, number]> = [];
-  let cur = goalState;
-  while (cur !== -1) {
-    const cell = cur >> 1;
-    const xi = cell % nx;
-    const yi = (cell - xi) / nx;
-    pts.push([xs[xi], ys[yi]]);
-    cur = parent[cur];
-  }
-  pts.reverse();
-  return pts;
-}
-
-function nxiEqualsTarget(xi: number, yi: number, txi: number, tyi: number): boolean {
-  return xi === txi && yi === tyi;
-}
-
-function buildOrthogonalPath(
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  wireIdx = 0,
-  allNodes: CanvasNode[] = [],
-  autoRoute = true,
-  expandedKeys?: Set<string>,
-  customIpBlocks: IpBlockDefinition[] = [],
-  precomputedBaseRects?: NodeRect[],
-  fastDragMode = false
-): { d: string; pts: Array<[number, number]> } {
-  const rx1 = Math.round(x1);
-  const ry1 = Math.round(y1);
-  const rx2 = Math.round(x2);
-  const ry2 = Math.round(y2);
-
-  if (allNodes.length === 0 && !precomputedBaseRects) {
-    const midX = Math.round((rx1 + rx2) / 2);
-    return ptsToPathResult([
-      [rx1, ry1],
-      [midX, ry1],
-      [midX, ry2],
-      [rx2, ry2],
-    ]);
-  }
-
-  const baseRects: NodeRect[] =
-    precomputedBaseRects ||
-    allNodes.map((n) => ({
-      id: n.id,
-      x1: Math.round(n.x),
-      y1: Math.round(n.y),
-      x2: Math.round(n.x + NODE_WIDTH),
-      y2: Math.round(n.y + getNodeHeight(n, getIpBlock(n.blockId, customIpBlocks), expandedKeys)),
-    }));
-
-  const buildPaddedRects = (pad: number): NodeRect[] =>
-    baseRects.map((r) => ({
-      id: r.id,
-      x1: r.x1 - pad,
-      y1: r.y1 - pad,
-      x2: r.x2 + pad,
-      y2: r.y2 + pad,
-    }));
-
-  // Fast-path O(1) orthogonal Z/L check before allocating Hanan A* grid
-  if (rx2 > rx1 + NODE_CLEARANCE * 2 + 4) {
-    const pad = NODE_CLEARANCE;
-    const laneShift = autoRoute ? ((wireIdx % 5) - 2) * 8 : 0;
-    const midX = Math.round(
-      Math.max(rx1 + pad + 2, Math.min(rx2 - pad - 2, (rx1 + rx2) / 2 + laneShift))
-    );
-    const sx = rx1 + pad;
-    const tx = rx2 - pad;
-    const obs = buildPaddedRects(pad).filter(
-      (r) => !isPointInsideRect(sx, ry1, r) && !isPointInsideRect(tx, ry2, r)
-    );
-    if (
-      isSegmentClear(sx, ry1, midX, ry1, obs) &&
-      isSegmentClear(midX, ry1, midX, ry2, obs) &&
-      isSegmentClear(midX, ry2, tx, ry2, obs)
-    ) {
-      return ptsToPathResult([
-        [rx1, ry1],
-        [midX, ry1],
-        [midX, ry2],
-        [rx2, ry2],
-      ]);
-    }
-  }
-
-  // While actively dragging a node at 60fps, skip Hanan A* allocation and use O(1) 5-segment path
-  if (fastDragMode) {
-    const exitX = rx1 + 14 + (wireIdx % 4) * 4;
-    const enterX = rx2 - 14 - (wireIdx % 4) * 4;
-    if (rx2 <= rx1 + NODE_CLEARANCE * 2 + 4) {
-      const midY = Math.round((ry1 + ry2) / 2);
-      return ptsToPathResult([
-        [rx1, ry1],
-        [exitX, ry1],
-        [exitX, midY],
-        [enterX, midY],
-        [enterX, ry2],
-        [rx2, ry2],
-      ]);
-    }
-    const midX = Math.round((rx1 + rx2) / 2);
-    return ptsToPathResult([
-      [rx1, ry1],
-      [midX, ry1],
-      [midX, ry2],
-      [rx2, ry2],
-    ]);
-  }
-
-  // Try strict clearance (12px) first, then tighter (3px) if user dragged blocks very close
-  for (const pad of [NODE_CLEARANCE, 3, 1]) {
-    const obstacles = buildPaddedRects(pad);
-    const sx = rx1 + pad;
-    const tx = rx2 - pad;
-
-    // Exclude any obstacle that physically overlaps the exact port exit/entry stem
-    const activeObstacles = obstacles.filter(
-      (r) => !isPointInsideRect(sx, ry1, r) && !isPointInsideRect(tx, ry2, r)
-    );
-
-    const routed = runHananAStar(sx, ry1, tx, ry2, activeObstacles, wireIdx, autoRoute);
-    if (routed && routed.length > 0) {
-      return ptsToPathResult([[rx1, ry1], ...routed, [rx2, ry2]]);
-    }
-  }
-
-  // Absolute fallback around outer bounding box of all nodes (guaranteed clear of all nodes)
-  const rects = buildPaddedRects(NODE_CLEARANCE);
-  const topY = Math.min(...rects.map((r) => r.y1), ry1, ry2) - 18 - (wireIdx % 5) * 6;
-  const exitX = rx1 + 14;
-  const enterX = rx2 - 14;
-  return ptsToPathResult([
-    [rx1, ry1],
-    [exitX, ry1],
-    [exitX, topY],
-    [enterX, topY],
-    [enterX, ry2],
-    [rx2, ry2],
-  ]);
-}
-
-function findPathSplitPoint(
-  ptsA: Array<[number, number]>,
-  ptsB: Array<[number, number]>
-): [number, number] | null {
-  if (ptsA.length < 2 || ptsB.length < 2) return null;
-  const maxSeg = Math.min(ptsA.length, ptsB.length) - 1;
-  for (let i = 0; i < maxSeg; i++) {
-    const [ax0, ay0] = ptsA[i];
-    const [ax1, ay1] = ptsA[i + 1];
-    const [bx0, by0] = ptsB[i];
-    const [bx1, by1] = ptsB[i + 1];
-    if (ax0 !== bx0 || ay0 !== by0) break;
-
-    if (ax1 === bx1 && ay1 === by1) continue;
-
-    // Same horizontal ray from identical start vertex
-    if (ay0 === ay1 && by0 === by1 && (ax1 - ax0) * (bx1 - bx0) > 0) {
-      const splitX = Math.abs(ax1 - ax0) <= Math.abs(bx1 - bx0) ? ax1 : bx1;
-      return [splitX, ay0];
-    }
-    // Same vertical ray from identical start vertex
-    if (ax0 === ax1 && bx0 === bx1 && (ay1 - ay0) * (by1 - by0) > 0) {
-      const splitY = Math.abs(ay1 - ay0) <= Math.abs(by1 - by0) ? ay1 : by1;
-      return [ax0, splitY];
-    }
-    return [ax0, ay0];
-  }
-  return null;
 }
 
 export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
@@ -1377,7 +948,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     );
   }, [project.nodes, dragNodePos]);
 
-  const routedWires = useMemo(() => {
+  const routingResult = useMemo(() => {
     const nodeById = new Map<string, CanvasNode>();
     const baseRects: NodeRect[] = [];
     for (const n of displayNodes) {
@@ -1419,8 +990,8 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       return getPortPosition(node, layout?.def, portId, effectiveExpandedPortKeys);
     };
 
-    return project.wires
-      .map((wire, wireIdx) => {
+    const metaList = project.wires
+      .map((wire) => {
         const srcNode = nodeById.get(wire.sourceNodeId);
         const tgtNode = nodeById.get(wire.targetNodeId);
         if (!srcNode || !tgtNode) return null;
@@ -1428,19 +999,6 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
         const tgtDef = nodeLayoutMap.get(tgtNode.id)?.def;
         const p1 = resolveCachedPortPos(srcNode, wire.sourcePortId);
         const p2 = resolveCachedPortPos(tgtNode, wire.targetPortId);
-        const { d, pts } = buildOrthogonalPath(
-          p1.x,
-          p1.y,
-          p2.x,
-          p2.y,
-          wireIdx,
-          displayNodes,
-          autoRoute,
-          effectiveExpandedPortKeys,
-          customIpBlocks,
-          baseRects,
-          dragNodePos !== null
-        );
         const srcPort = resolvePortWithSlice(
           getNodeEffectivePorts(srcNode, srcDef),
           wire.sourcePortId
@@ -1450,23 +1008,61 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
           wire.targetPortId
         )?.effectivePort;
         const isBus = isBusOrInterfacePort(srcPort) || isBusOrInterfacePort(tgtPort);
-        return { wire, p1, p2, d, pts, isBus };
+        const netKey = `${wire.sourceNodeId}:${wire.sourcePortId}`;
+        return { wire, p1, p2, isBus, netKey };
       })
       .filter((item): item is NonNullable<typeof item> => Boolean(item));
-  }, [displayNodes, dragNodePos, nodeLayoutMap, project.wires, autoRoute, customIpBlocks, effectiveExpandedPortKeys]);
+
+    const routed = routeSchematicWires(
+      metaList.map((m) => ({
+        id: m.wire.id,
+        netKey: m.netKey,
+        sourceNodeId: m.wire.sourceNodeId,
+        sourcePortId: m.wire.sourcePortId,
+        targetNodeId: m.wire.targetNodeId,
+        targetPortId: m.wire.targetPortId,
+        p1: m.p1,
+        p2: m.p2,
+        isBus: m.isBus,
+      })),
+      baseRects,
+      {
+        autoRoute,
+        fastDragMode: dragNodePos !== null,
+      }
+    );
+
+    const routedById = new Map(routed.wires.map((rw) => [rw.id, rw]));
+    const wires = metaList.map((m) => {
+      const rw = routedById.get(m.wire.id)!;
+      return {
+        wire: m.wire,
+        p1: m.p1,
+        p2: m.p2,
+        d: rw.d,
+        pts: rw.pts,
+        isBus: m.isBus,
+        netKey: m.netKey,
+      };
+    });
+
+    return { wires, rawJunctions: routed.junctions };
+  }, [displayNodes, dragNodePos, nodeLayoutMap, project.wires, autoRoute, effectiveExpandedPortKeys]);
+
+  const routedWires = routingResult.wires;
 
   const branchJunctions = useMemo(() => {
-    const bySource = new Map<string, typeof routedWires>();
+    const byNet = new Map<string, typeof routedWires>();
     for (const rw of routedWires) {
-      const key = `${rw.wire.sourceNodeId}:${rw.wire.sourcePortId}`;
-      const arr = bySource.get(key) || [];
+      const arr = byNet.get(rw.netKey) || [];
       arr.push(rw);
-      bySource.set(key, arr);
+      byNet.set(rw.netKey, arr);
     }
 
-    const junctions = new Map<string, { x: number; y: number; color: string }>();
-    for (const group of bySource.values()) {
-      if (group.length < 2) continue;
+    const seen = new Set<string>();
+    const out: Array<{ x: number; y: number; color: string }> = [];
+    for (const j of routingResult.rawJunctions) {
+      const group = byNet.get(j.netKey) || [];
       const anyActive = group.some(
         (rw) =>
           selectedWireId === rw.wire.id ||
@@ -1475,23 +1071,14 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       );
       const isBusGroup = group.some((rw) => rw.isBus);
       const color = anyActive ? '#ff7f0e' : isBusGroup ? '#3b5998' : '#1e293b';
-
-      for (let i = 0; i < group.length; i++) {
-        for (let j = i + 1; j < group.length; j++) {
-          const split = findPathSplitPoint(group[i].pts, group[j].pts);
-          if (split) {
-            const jx = Math.round(split[0]);
-            const jy = Math.round(split[1]);
-            const key = `${jx}:${jy}`;
-            if (!junctions.has(key)) {
-              junctions.set(key, { x: jx, y: jy, color });
-            }
-          }
-        }
+      const key = `${j.x}:${j.y}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({ x: j.x, y: j.y, color });
       }
     }
-    return Array.from(junctions.values());
-  }, [routedWires, selectedWireId, selectedNodeId]);
+    return out;
+  }, [routingResult.rawJunctions, routedWires, selectedWireId, selectedNodeId]);
 
   return (
     <div className="h-full flex flex-col bg-white overflow-hidden">
@@ -1739,17 +1326,12 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
               {/* Pending active wire preview */}
               {pendingWire && (
                 <path
-                  d={
-                    buildOrthogonalPath(
-                      pendingWire.x,
-                      pendingWire.y,
-                      mouseWorld.x,
-                      mouseWorld.y,
-                      0,
-                      [],
-                      false
-                    ).d
-                  }
+                  d={buildSimpleOrthogonalPreview(
+                    pendingWire.x,
+                    pendingWire.y,
+                    mouseWorld.x,
+                    mouseWorld.y
+                  )}
                   fill="none"
                   stroke="#ff7f0e"
                   strokeWidth={2.5}

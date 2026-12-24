@@ -162,17 +162,39 @@ Compact multi-project workspace backed by SQLite + Drizzle ORM with `.ice` schem
 
 ### 1. Prerequisites
 - **Node.js `20+`** and `npm`
-- *(Optional, for real bitstream compilation & hardware flashing)*:
-  - `yosys`, `nextpnr-ecp5`, `ecppack`, `openFPGALoader` ([OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build/releases))
-  - Either place the extracted OSS CAD Suite directory at `./tools/oss-cad-suite` (auto-detected by `server.ts`, gitignored via `/tools/`) or set `OSS_CAD_SUITE_ROOT` in `.env` (or add `bin/` to system `PATH`).
+- **OSS CAD Suite** (`yosys`, `nextpnr-ecp5`, `ecppack`, `openFPGALoader`) — installed automatically into `./tools/oss-cad-suite` by the setup scripts below (or placed manually / added to `PATH`).
 
-### 2. Install Dependencies & Configure Environment
+### 2. One-Command Full Install (App + Dependencies + OSS CAD Suite)
+
+#### Linux (Ubuntu / Debian / Fedora / Arch)
 ```bash
 git clone <your-repository-url>
 cd my-fpga-studio
 
+chmod +x scripts/install-linux.sh
+./scripts/install-linux.sh --with-udev
+```
+- Installs `npm` dependencies, creates `.env` from `.env.example`, downloads & unpacks OSS CAD Suite (`linux-x64` or `linux-arm64`) into `./tools/oss-cad-suite`, verifies binaries, and configures FTDI/USB-JTAG udev rules (with `--with-udev`).
+
+#### Windows 10 / 11 (PowerShell or CMD)
+```powershell
+git clone <your-repository-url>
+cd my-fpga-studio
+
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
+```
+Or double-click / run from Command Prompt:
+```cmd
+scripts\install-windows.bat
+```
+- Creates `.env`, installs `npm` dependencies, downloads & extracts the official `oss-cad-suite-windows-x64` release into `.\tools\oss-cad-suite`, and verifies `yosys.exe`, `nextpnr-ecp5.exe`, `ecppack.exe`, and `openFPGALoader.exe`.
+- For hardware USB-JTAG flashing on Windows, bind FT2232H Interface 0 to **libusbK** or **WinUSB** using [Zadig](https://zadig.akeo.ie/).
+
+#### Cross-Platform OSS CAD Suite Only (when `npm install` is already done)
+```bash
 npm install
-cp .env.example .env
+cp .env.example .env      # (Windows: copy .env.example .env)
+npm run setup:oss-cad
 ```
 
 Default `.env` variables:
@@ -182,7 +204,7 @@ DATABASE_PATH="./data/ecp5_studio.db"
 OSS_CAD_SUITE_ROOT=""
 ```
 
-### 3. Run in Development Mode
+### 3. Run the Studio
 ```bash
 npm run dev
 ```

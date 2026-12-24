@@ -23,6 +23,7 @@ import {
 import { SAMPLE_ICE_FILES, migrateIceToEcp5WithReport, parseIceFile } from '../src/utils/iceParser';
 import { computeCompactTidyLayout } from '../src/utils/canvasLayout';
 import { getExpandedSubPorts, parsePortSliceId } from '../src/utils/portSlice';
+import { NodeRect, WireRouterInput, routeSchematicWires } from '../src/utils/wireRouter';
 
 describe('Verilog-2001 Parser & Toolchain Log Parser', () => {
   it('parses ANSI module parameters, bus widths, and directions accurately', () => {
@@ -1085,6 +1086,223 @@ describe('Toolchain Diagnostics, Verilog Compatibility & DB FK Protection', () =
     expect(buildsJson.builds.map((b) => b.action)).toEqual(
       expect.arrayContaining(['synthesis', 'pnr', 'bitstream'])
     );
+  });
+
+  it('resolves official YosysHQ OSS CAD Suite release assets for Linux (x64/arm64) and Windows (x64)', async () => {
+    const { resolveOssCadPlatformPrefix, selectReleaseAsset } = await import('../scripts/install-oss-cad.mjs');
+
+    expect(resolveOssCadPlatformPrefix('linux', 'x64')).toBe('oss-cad-suite-linux-x64-');
+    expect(resolveOssCadPlatformPrefix('linux', 'arm64')).toBe('oss-cad-suite-linux-arm64-');
+    expect(resolveOssCadPlatformPrefix('win32', 'x64')).toBe('oss-cad-suite-windows-x64-');
+
+    const mockAssets = [
+      {
+        name: 'oss-cad-suite-linux-x64-20260101.tgz',
+        browser_download_url: 'https://example.com/oss-cad-suite-linux-x64-20260101.tgz',
+      },
+      {
+        name: 'oss-cad-suite-windows-x64-20260101.exe',
+        browser_download_url: 'https://example.com/oss-cad-suite-windows-x64-20260101.exe',
+      },
+      {
+        name: 'oss-cad-suite-windows-x64-20260101.tgz',
+        browser_download_url: 'https://example.com/oss-cad-suite-windows-x64-20260101.tgz',
+      },
+    ];
+
+    expect(selectReleaseAsset(mockAssets, 'linux', 'x64').name).toBe('oss-cad-suite-linux-x64-20260101.tgz');
+    // Prefers .tgz on Windows when both .tgz and .exe exist, falls back to .exe when only .exe exists
+    expect(selectReleaseAsset(mockAssets, 'win32', 'x64').name).toBe('oss-cad-suite-windows-x64-20260101.tgz');
+    expect(selectReleaseAsset([mockAssets[1]], 'win32', 'x64').name).toBe('oss-cad-suite-windows-x64-20260101.exe');
+  });
+});
+
+describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
+  function assertValidRouting(
+    label: string,
+    wires: WireRouterInput[],
+    rects: NodeRect[],
+    autoRoute: boolean
+  ) {
+    const routed = routeSchematicWires(wires, rects, { autoRoute });
+    expect(routed.wires).toHaveLength(wires.length);
+
+    interface Seg {
+      netKey: string;
+      wireId: string;
+      ax: number;
+      ay: number;
+      bx: number;
+      by: number;
+    }
+    const allSegs: Seg[] = [];
+
+    for (const rw of routed.wires) {
+      expect(rw.pts.length, `${label} wire ${rw.id} has < 2 pts`).toBeGreaterThanOrEqual(2);
+      for (let i = 0; i < rw.pts.length - 1; i++) {
+        const [ax, ay] = rw.pts[i];
+        const [bx, by] = rw.pts[i + 1];
+        expect(
+          ax === bx || ay === by,
+          `${label} wire ${rw.id} non-orthogonal segment (${ax},${ay})->(${bx},${by})`
+        ).toBe(true);
+        if (ax === bx && ay === by) continue;
+
+        // Check zero interior block crossing
+        for (const r of rects) {
+          if (ax === bx) {
+            const minY = Math.min(ay, by);
+            const maxY = Math.max(ay, by);
+            const crosses = ax > r.x1 && ax < r.x2 && maxY > r.y1 && minY < r.y2;
+            expect(
+              crosses,
+              `${label} wire ${rw.id} (${rw.netKey}) crosses block ${r.id} vertically at x=${ax} y=[${minY},${maxY}] rect=(${r.x1},${r.y1},${r.x2},${r.y2})`
+            ).toBe(false);
+          } else {
+            const minX = Math.min(ax, bx);
+            const maxX = Math.max(ax, bx);
+            const crosses = ay > r.y1 && ay < r.y2 && maxX > r.x1 && minX < r.x2;
+            expect(
+              crosses,
+              `${label} wire ${rw.id} (${rw.netKey}) crosses block ${r.id} horizontally at y=${ay} x=[${minX},${maxX}] rect=(${r.x1},${r.y1},${r.x2},${r.y2})`
+            ).toBe(false);
+          }
+        }
+
+        allSegs.push({ netKey: rw.netKey, wireId: rw.id, ax, ay, bx, by });
+      }
+    }
+
+    // Check zero collinear overlap between distinct nets
+    for (let i = 0; i < allSegs.length; i++) {
+      const a = allSegs[i];
+      const aHoriz = a.ay === a.by;
+      for (let j = i + 1; j < allSegs.length; j++) {
+        const b = allSegs[j];
+        if (a.netKey === b.netKey) continue;
+        const bHoriz = b.ay === b.by;
+        if (aHoriz !== bHoriz) continue;
+        if (aHoriz) {
+          if (a.ay !== b.ay) continue;
+          const overlap = Math.min(Math.max(a.ax, a.bx), Math.max(b.ax, b.bx)) - Math.max(Math.min(a.ax, a.bx), Math.min(b.ax, b.bx));
+          expect(
+            overlap > 0,
+            `${label} horizontal collinear overlap y=${a.ay} len=${overlap} between ${a.netKey} (${a.wireId}) and ${b.netKey} (${b.wireId})`
+          ).toBe(false);
+        } else {
+          if (a.ax !== b.ax) continue;
+          const overlap = Math.min(Math.max(a.ay, a.by), Math.max(b.ay, b.by)) - Math.max(Math.min(a.ay, a.by), Math.min(b.ay, b.by));
+          expect(
+            overlap > 0,
+            `${label} vertical collinear overlap x=${a.ax} len=${overlap} between ${a.netKey} (${a.wireId}) and ${b.netKey} (${b.wireId})`
+          ).toBe(false);
+        }
+      }
+    }
+
+    return routed;
+  }
+
+  function buildRouterInputsFromProject(proj: FpgaProject): { rects: NodeRect[]; wires: WireRouterInput[] } {
+    const NODE_WIDTH = 296;
+    const PORT_STUB = 10;
+    const nodesById = new Map(proj.nodes.map((n) => [n.id, n]));
+    const rects: NodeRect[] = proj.nodes.map((n) => ({
+      id: n.id,
+      x1: Math.round(n.x),
+      y1: Math.round(n.y),
+      x2: Math.round(n.x + NODE_WIDTH),
+      y2: Math.round(n.y + 180),
+    }));
+
+    const outCount = new Map<string, Map<string, number>>();
+    const inCount = new Map<string, Map<string, number>>();
+    for (const w of proj.wires) {
+      if (!outCount.has(w.sourceNodeId)) outCount.set(w.sourceNodeId, new Map());
+      const om = outCount.get(w.sourceNodeId)!;
+      if (!om.has(w.sourcePortId)) om.set(w.sourcePortId, om.size);
+
+      if (!inCount.has(w.targetNodeId)) inCount.set(w.targetNodeId, new Map());
+      const im = inCount.get(w.targetNodeId)!;
+      if (!im.has(w.targetPortId)) im.set(w.targetPortId, im.size);
+    }
+
+    const wires: WireRouterInput[] = [];
+    for (const w of proj.wires) {
+      const sn = nodesById.get(w.sourceNodeId);
+      const tn = nodesById.get(w.targetNodeId);
+      if (!sn || !tn) continue;
+      const si = outCount.get(sn.id)?.get(w.sourcePortId) ?? 0;
+      const ti = inCount.get(tn.id)?.get(w.targetPortId) ?? 0;
+      wires.push({
+        id: w.id,
+        netKey: `${w.sourceNodeId}:${w.sourcePortId}`,
+        sourceNodeId: w.sourceNodeId,
+        sourcePortId: w.sourcePortId,
+        targetNodeId: w.targetNodeId,
+        targetPortId: w.targetPortId,
+        p1: { x: sn.x + NODE_WIDTH + PORT_STUB, y: sn.y + 68 + si * 22, direction: 'output' },
+        p2: { x: tn.x - PORT_STUB, y: tn.y + 68 + ti * 22, direction: 'input' },
+        isBus: w.sourcePortId.includes('data') || w.sourcePortId.includes('addr') || w.sourcePortId.includes('rgb'),
+      });
+    }
+    return { rects, wires };
+  }
+
+  it('routes all starter templates with zero block crossings and zero inter-net collinear overlaps (Auto Route ON & OFF)', () => {
+    for (const proj of INITIAL_PROJECTS) {
+      const { rects, wires } = buildRouterInputsFromProject(proj);
+      assertValidRouting(`${proj.id} [ON]`, wires, rects, true);
+      assertValidRouting(`${proj.id} [OFF]`, wires, rects, false);
+    }
+  });
+
+  it('routes 03. Ring of four DFFs.ice cleanly with shared-net T-junction dots and zero overlaps', () => {
+    const sample = SAMPLE_ICE_FILES['03. Ring of four DFFs.ice'];
+    const parsed = parseIceFile(sample.filename, JSON.stringify(sample.json));
+    const proj = migrateIceToEcp5WithReport(parsed, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    }).project;
+    proj.nodes = computeCompactTidyLayout(proj.nodes, proj.wires, () => 180, 296);
+
+    const { rects, wires } = buildRouterInputsFromProject(proj);
+    const routedOn = assertValidRouting('ring_dffs [ON]', wires, rects, true);
+    assertValidRouting('ring_dffs [OFF]', wires, rects, false);
+    // Global clk_25m & tic fanouts should produce crisp T-junction branch dots
+    expect(routedOn.junctions.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('allocates distinct well-spaced vertical tracks in a dense 6-net adjacent-column corridor', () => {
+    // Mirrors the close-up TOP_LOGIC -> dp16kd_bram_4k corridor (colStep=380, NODE_WIDTH=296, stub=10 => 64px tip gap)
+    const rects: NodeRect[] = [
+      { id: 'left', x1: 40, y1: 100, x2: 336, y2: 310 },
+      { id: 'right', x1: 420, y1: 160, x2: 716, y2: 370 },
+    ];
+    const wires: WireRouterInput[] = [
+      { id: 'w1', netKey: 'left:wea', sourceNodeId: 'left', sourcePortId: 'wea', targetNodeId: 'right', targetPortId: 'wea', p1: { x: 346, y: 150, direction: 'output' }, p2: { x: 410, y: 210, direction: 'input' }, isBus: false },
+      { id: 'w2', netKey: 'left:addr', sourceNodeId: 'left', sourcePortId: 'addr', targetNodeId: 'right', targetPortId: 'addr', p1: { x: 346, y: 174, direction: 'output' }, p2: { x: 410, y: 234, direction: 'input' }, isBus: true },
+      { id: 'w3', netKey: 'left:wdata', sourceNodeId: 'left', sourcePortId: 'wdata', targetNodeId: 'right', targetPortId: 'dina', p1: { x: 346, y: 198, direction: 'output' }, p2: { x: 410, y: 258, direction: 'input' }, isBus: true },
+      { id: 'w4', netKey: 'left:rgb', sourceNodeId: 'left', sourcePortId: 'rgb', targetNodeId: 'right', targetPortId: 'rgb', p1: { x: 346, y: 222, direction: 'output' }, p2: { x: 410, y: 282, direction: 'input' }, isBus: true },
+      { id: 'w5', netKey: 'left:sync', sourceNodeId: 'left', sourcePortId: 'sync', targetNodeId: 'right', targetPortId: 'sync', p1: { x: 346, y: 246, direction: 'output' }, p2: { x: 410, y: 306, direction: 'input' }, isBus: true },
+      { id: 'w6', netKey: 'left:clk', sourceNodeId: 'left', sourcePortId: 'clk', targetNodeId: 'right', targetPortId: 'clka', p1: { x: 346, y: 270, direction: 'output' }, p2: { x: 410, y: 190, direction: 'input' }, isBus: false },
+    ];
+
+    const routed = assertValidRouting('dense_corridor [ON]', wires, rects, true);
+    assertValidRouting('dense_corridor [OFF]', wires, rects, false);
+
+    // Every single net must have a unique vertical X coordinate separated by >= 5px
+    const vXs = routed.wires.map((rw) => {
+      const vSeg = rw.pts.find((p, i) => i < rw.pts.length - 1 && p[0] === rw.pts[i + 1][0]);
+      return vSeg ? vSeg[0] : -1;
+    });
+    const sortedXs = [...vXs].sort((a, b) => a - b);
+    expect(new Set(sortedXs).size).toBe(6);
+    for (let i = 0; i < sortedXs.length - 1; i++) {
+      expect(sortedXs[i + 1] - sortedXs[i]).toBeGreaterThanOrEqual(5);
+    }
   });
 });
 
