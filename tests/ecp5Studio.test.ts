@@ -1086,6 +1086,27 @@ describe('Toolchain Diagnostics, Verilog Compatibility & DB FK Protection', () =
     expect(buildsJson.builds.map((b) => b.action)).toEqual(
       expect.arrayContaining(['synthesis', 'pnr', 'bitstream'])
     );
+
+    // Streaming mode request returns 200 application/x-ndjson (if toolchain installed) or 503 (if missing)
+    const streamRes = await fetch(`${baseUrl}/api/toolchain/stage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+      body: JSON.stringify({
+        stage: 'synthesis',
+        projectId: INITIAL_PROJECTS[0].id,
+        freq: 50,
+        pkg: 'CABGA256',
+        speedGrade: '6',
+        files: bundle,
+        stream: true,
+      }),
+    });
+    expect([200, 503]).toContain(streamRes.status);
+    if (streamRes.status === 200) {
+      expect(streamRes.headers.get('content-type')).toContain('application/x-ndjson');
+      const bodyText = await streamRes.text();
+      expect(bodyText).toContain('"type":"done"');
+    }
   });
 
   it('resolves official YosysHQ OSS CAD Suite release assets for Linux (x64/arm64) and Windows (x64)', async () => {

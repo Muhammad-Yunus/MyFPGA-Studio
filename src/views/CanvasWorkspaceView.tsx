@@ -288,6 +288,8 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   const [drawerMode, setDrawerMode] = useState<'collapsed' | 'compact' | 'expanded'>('compact');
   const [localDockTab, setLocalDockTab] = useState<CanvasDockTab>('catalog');
   const [copiedDockLog, setCopiedDockLog] = useState(false);
+  const dockLogScrollRef = useRef<HTMLDivElement | null>(null);
+  const dockLogStickRef = useRef(true);
   const [catalogCollection, setCatalogCollection] = useState<'all' | 'custom' | IpBlockCollection>('all');
   const [catalogSearch, setCatalogSearch] = useState('');
   const [showTopRtlModal, setShowTopRtlModal] = useState(false);
@@ -304,9 +306,36 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       setLocalDockTab(tab);
       onChangeDockTab?.(tab);
       setDrawerMode((m) => (m === 'collapsed' ? 'compact' : m));
+      dockLogStickRef.current = true;
     },
     [onChangeDockTab]
   );
+
+  // Auto-scroll bottom dock log panel smoothly to latest line whenever streaming logs arrive
+  const activeDockLogCount =
+    activeDockTab === 'synthesis'
+      ? (project.buildReport.logs.yosys || []).length
+      : activeDockTab === 'pnr'
+      ? (project.buildReport.logs.nextpnr || []).length
+      : activeDockTab === 'bitstream'
+      ? (project.buildReport.logs.ecppack || []).length
+      : activeDockTab === 'flash'
+      ? (project.buildReport.logs.openFPGALoader || []).length
+      : 0;
+
+  useEffect(() => {
+    if (runningStage) {
+      dockLogStickRef.current = true;
+    }
+  }, [runningStage]);
+
+  useEffect(() => {
+    if (activeDockTab === 'catalog' || drawerMode === 'collapsed') return;
+    if (!dockLogStickRef.current) return;
+    const el = dockLogScrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [activeDockTab, activeDockLogCount, drawerMode, runningStage]);
 
   // When parent timeline runs a stage, auto-open the dock if collapsed so user sees logs
   const prevControlledDockTabRef = useRef<CanvasDockTab | undefined>(controlledDockTab);
@@ -2267,6 +2296,12 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
               {drawerMode !== 'collapsed' && activeLogMeta && (
                 <div
+                  ref={dockLogScrollRef}
+                  onScroll={(e) => {
+                    const el = e.currentTarget;
+                    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                    dockLogStickRef.current = distFromBottom <= 48;
+                  }}
                   className={`px-3 py-2 bg-[#0F172A] text-slate-200 font-mono text-[11.5px] leading-relaxed overflow-y-auto select-text ${
                     drawerMode === 'expanded' ? 'h-[280px]' : 'h-[144px]'
                   }`}

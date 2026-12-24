@@ -183,7 +183,8 @@ async function runHostCommand(
   args: string[],
   cwd: string,
   ctx: ToolchainContext,
-  timeoutMs = 120000
+  timeoutMs = 120000,
+  onLine?: (line: string) => void
 ): Promise<{ code: number; lines: string[]; binPath: string }> {
   const { binPath } = resolveToolBinary(name, ctx);
   const { command, commandArgs } = buildSpawnInvocation(binPath, args);
@@ -192,6 +193,16 @@ async function runHostCommand(
     const lines: string[] = [];
     let settled = false;
     let timedOut = false;
+    let stdoutRem = '';
+    let stderrRem = '';
+
+    const emitLine = (raw: string) => {
+      const cleaned = raw.trimEnd();
+      if (cleaned.trim().length > 0) {
+        lines.push(cleaned);
+        onLine?.(cleaned);
+      }
+    };
 
     const proc = spawn(command, commandArgs, {
       cwd,
@@ -201,7 +212,7 @@ async function runHostCommand(
 
     const timer = setTimeout(() => {
       timedOut = true;
-      lines.push(`[ERROR] Command timed out after ${Math.round(timeoutMs / 1000)}s: ${binPath} (cwd=${cwd})`);
+      emitLine(`[ERROR] Command timed out after ${Math.round(timeoutMs / 1000)}s: ${binPath} (cwd=${cwd})`);
       try {
         proc.kill();
       } catch {
@@ -209,35 +220,76 @@ async function runHostCommand(
       }
     }, timeoutMs);
 
-    const pushLines = (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      for (const l of text.split(/\r?\n/)) {
-        if (l.trim().length > 0) lines.push(l);
+    const pushChunk = (chunk: Buffer, streamName: 'stdout' | 'stderr') => {
+      const prev = streamName === 'stdout' ? stdoutRem : stderrRem;
+      const combined = prev + chunk.toString('utf8');
+      // Split on CRLF, LF, or standalone CR progress updates so openFPGALoader/yosys stream live
+      const parts = combined.split(/\r\n|\n|\r/);
+      const tail = parts.pop() ?? '';
+      if (streamName === 'stdout') stdoutRem = tail;
+      else stderrRem = tail;
+      for (let i = 0; i < parts.length; i++) {
+        emitLine(parts[i]);
       }
+      // If a long progress bar line stays in tail without newline (e.g. openFPGALoader), wait for next delimiter
     };
 
-    proc.stdout.on('data', pushLines);
-    proc.stderr.on('data', pushLines);
+    proc.stdout.on('data', (chunk: Buffer) => pushChunk(chunk, 'stdout'));
+    proc.stderr.on('data', (chunk: Buffer) => pushChunk(chunk, 'stderr'));
     proc.on('error', (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      lines.push(`[ERROR] Failed to spawn ${binPath} (cwd=${cwd}): ${err.message}`);
+      emitLine(`[ERROR] Failed to spawn ${binPath} (cwd=${cwd}): ${err.message}`);
       resolve({ code: 1, lines, binPath });
     });
     proc.on('close', (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (stdoutRem.trim().length > 0) {
+        emitLine(stdoutRem);
+        stdoutRem = '';
+      }
+      if (stderrRem.trim().length > 0) {
+        emitLine(stderrRem);
+        stderrRem = '';
+      }
       const exitCode = timedOut ? 124 : code ?? 1;
       if (exitCode !== 0 && lines.length === 0) {
-        lines.push(
+        emitLine(
           `[ERROR] ${name} exited silently with code ${exitCode} (${binPath}, cwd=${cwd}). Verify DLL/shared-library PATH includes bin and lib folders.`
         );
       }
       resolve({ code: exitCode, lines, binPath });
     });
   });
+}
+
+function shouldStreamNdjson(req: Request, bodyStreamFlag?: unknown): boolean {
+  if (bodyStreamFlag === true) return true;
+  const accept = String(req.headers.accept || '');
+  return accept.includes('application/x-ndjson');
+}
+
+function beginNdjsonStream(res: Response) {
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.setHeader('Connection', 'keep-alive');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+  const writeEvent = (event: Record<string, unknown>) => {
+    if (res.writableEnded || res.destroyed) return;
+    res.write(`${JSON.stringify(event)}\n`);
+  };
+  const endWithDone = (payload: Record<string, unknown>) => {
+    if (res.writableEnded || res.destroyed) return;
+    res.write(`${JSON.stringify({ type: 'done', payload })}\n`);
+    res.end();
+  };
+  return { writeEvent, endWithDone };
 }
 
 export interface FlashCommandInput {
@@ -1127,7 +1179,7 @@ export function createApp(repo: Ecp5Repository): Express {
   });
 
   app.post('/api/toolchain/stage', async (req: Request, res: Response) => {
-    const { stage, projectId, freq, pkg, speedGrade, files, ephemeral } = (req.body || {}) as {
+    const { stage, projectId, freq, pkg, speedGrade, files, ephemeral, stream } = (req.body || {}) as {
       stage?: string;
       projectId?: string;
       freq?: number;
@@ -1135,7 +1187,10 @@ export function createApp(repo: Ecp5Repository): Express {
       speedGrade?: string;
       files?: Record<string, string>;
       ephemeral?: boolean;
+      stream?: boolean;
     };
+
+    const useStream = shouldStreamNdjson(req, stream);
 
     if (stage !== 'synthesis' && stage !== 'pnr' && stage !== 'bitstream') {
       res.status(400).json({ error: "stage must be 'synthesis', 'pnr', or 'bitstream'." });
@@ -1274,17 +1329,31 @@ export function createApp(repo: Ecp5Repository): Express {
     let success = true;
     const ranStages: Array<'synthesis' | 'pnr' | 'bitstream'> = [];
 
+    const streamer = useStream ? beginNdjsonStream(res) : null;
+    const emitLog = (tool: 'yosys' | 'nextpnr' | 'ecppack' | 'openFPGALoader', line: string) => {
+      streamer?.writeEvent({ type: 'log', tool, line });
+    };
+    const emitStage = (s: 'synthesis' | 'pnr' | 'bitstream' | 'flash', st: 'running' | 'success' | 'error') => {
+      streamer?.writeEvent({ type: 'stage', stage: s, status: st });
+    };
+
     // Step 1: Synthesis (always on 'synthesis', or if design.json missing / RTL modified)
     if (stage === 'synthesis' || rtlChanged || !fs.existsSync(jsonFile)) {
       ranStages.push('synthesis');
+      emitStage('synthesis', 'running');
+      const synthCmd = `[CMD] yosys -p "read_verilog top.v ${ipFiles.join(' ')}; synth_ecp5 -top top -json design.json"`;
+      emitLog('yosys', synthCmd);
       const yosysRes = await runHostCommand(
         'yosys',
         ['-p', `read_verilog top.v ${ipFiles.join(' ')}; synth_ecp5 -top top -json design.json`],
         workDir,
-        ctx
+        ctx,
+        120000,
+        (line) => emitLog('yosys', line)
       );
-      yosysLines = [`[CMD] yosys -p "read_verilog top.v ${ipFiles.join(' ')}; synth_ecp5 -top top -json design.json"`, ...yosysRes.lines];
+      yosysLines = [synthCmd, ...yosysRes.lines];
       success = yosysRes.code === 0;
+      emitStage('synthesis', success ? 'success' : 'error');
       if (rtlChanged) {
         if (fs.existsSync(cfgFile)) fs.rmSync(cfgFile, { force: true });
         if (fs.existsSync(bitFile)) fs.rmSync(bitFile, { force: true });
@@ -1294,6 +1363,7 @@ export function createApp(repo: Ecp5Repository): Express {
     // Step 2: Place & Route
     if (success && (stage === 'pnr' || (stage === 'bitstream' && (rtlChanged || lpfChanged || !fs.existsSync(cfgFile))))) {
       ranStages.push('pnr');
+      emitStage('pnr', 'running');
       const pnrArgs = [
         '--25k',
         '--package',
@@ -1309,22 +1379,43 @@ export function createApp(repo: Ecp5Repository): Express {
         '--freq',
         String(targetFreq),
       ];
-      const nextRes = await runHostCommand('nextpnr-ecp5', pnrArgs, workDir, ctx);
-      nextpnrLines = [`[CMD] nextpnr-ecp5 ${pnrArgs.join(' ')}`, ...nextRes.lines];
+      const pnrCmd = `[CMD] nextpnr-ecp5 ${pnrArgs.join(' ')}`;
+      emitLog('nextpnr', pnrCmd);
+      const nextRes = await runHostCommand(
+        'nextpnr-ecp5',
+        pnrArgs,
+        workDir,
+        ctx,
+        120000,
+        (line) => emitLog('nextpnr', line)
+      );
+      nextpnrLines = [pnrCmd, ...nextRes.lines];
       success = nextRes.code === 0;
+      emitStage('pnr', success ? 'success' : 'error');
       if (fs.existsSync(bitFile)) fs.rmSync(bitFile, { force: true });
     }
 
     // Step 3: Generate Bitstream
     if (success && stage === 'bitstream') {
       ranStages.push('bitstream');
+      emitStage('bitstream', 'running');
       const packArgs = ['--compress', '--freq', '62.0', 'design.config', 'design.bit'];
-      const packRes = await runHostCommand('ecppack', packArgs, workDir, ctx);
-      ecppackLines = [
-        `[CMD] ecppack ${packArgs.join(' ')}`,
-        ...(packRes.lines.length > 0 ? packRes.lines : [`[INFO] ecppack finished (code ${packRes.code}).`]),
-      ];
+      const packCmd = `[CMD] ecppack ${packArgs.join(' ')}`;
+      emitLog('ecppack', packCmd);
+      const packRes = await runHostCommand(
+        'ecppack',
+        packArgs,
+        workDir,
+        ctx,
+        120000,
+        (line) => emitLog('ecppack', line)
+      );
+      const tailInfo =
+        packRes.lines.length > 0 ? [] : [`[INFO] ecppack finished (code ${packRes.code}).`];
+      tailInfo.forEach((l) => emitLog('ecppack', l));
+      ecppackLines = [packCmd, ...packRes.lines, ...tailInfo];
       success = packRes.code === 0;
+      emitStage('bitstream', success ? 'success' : 'error');
       if (success && fs.existsSync(bitFile)) {
         bitstreamBytes = fs.statSync(bitFile).size;
         const usbBoards = await probeBoardsAndUsb(ctx);
@@ -1338,6 +1429,7 @@ export function createApp(repo: Ecp5Repository): Express {
           `[INFO] Bitstream ready (${bitstreamBytes.toLocaleString()} bytes) at design.bit.`,
           `[INFO] Click Flash in the toolbar or run: ${commandPreview}`,
         ];
+        loaderReadyLines.forEach((l) => emitLog('openFPGALoader', l));
       }
     }
 
@@ -1370,7 +1462,20 @@ export function createApp(repo: Ecp5Repository): Express {
       repo.insertBuildJob(job);
     }
 
-    res.json({ success, stage, ranStages, metrics: parsed, logs, job: isEphemeral ? undefined : job, hints: [] });
+    const responsePayload = {
+      success,
+      stage,
+      ranStages,
+      metrics: parsed,
+      logs,
+      job: isEphemeral ? undefined : job,
+      hints: [],
+    };
+    if (streamer) {
+      streamer.endWithDone(responsePayload);
+    } else {
+      res.json(responsePayload);
+    }
   });
 
   app.post('/api/toolchain/flash', async (req: Request, res: Response) => {
@@ -1400,8 +1505,10 @@ export function createApp(repo: Ecp5Repository): Express {
       cableIndex?: unknown;
       icestudioCompat?: unknown;
       ephemeral?: boolean;
+      stream?: boolean;
     };
-    const { projectId, ephemeral } = rawBody;
+    const { projectId, ephemeral, stream } = rawBody;
+    const useStream = shouldStreamNdjson(req, stream);
     if (!projectId || typeof projectId !== 'string') {
       res.status(400).json({ error: 'projectId is required.' });
       return;
@@ -1440,14 +1547,29 @@ export function createApp(repo: Ecp5Repository): Express {
       boardsSupport: usbAndBoards.boardsSupport,
     });
 
-    const flashRes = await runHostCommand('openFPGALoader', args, workDir, ctx);
+    const streamer = useStream ? beginNdjsonStream(res) : null;
+    const { binPath: loaderBinPath } = resolveToolBinary('openFPGALoader', ctx);
+    const cmdLine = `[CMD] ${loaderBinPath} ${args.join(' ')} (cwd=${workDir})`;
+    streamer?.writeEvent({ type: 'stage', stage: 'flash', status: 'running' });
+    streamer?.writeEvent({ type: 'log', tool: 'openFPGALoader', line: cmdLine });
+
+    const flashRes = await runHostCommand(
+      'openFPGALoader',
+      args,
+      workDir,
+      ctx,
+      120000,
+      (line) => streamer?.writeEvent({ type: 'log', tool: 'openFPGALoader', line })
+    );
     const success = flashRes.code === 0;
-    const classified = success ? { status: 'detected_ecp5' as const, idcodes: [EXPECTED_ECP5_IDCODE], hints: [] } : classifyOpenFpgaLoaderOutput(flashRes.lines);
-    const annotatedLogs = [
-      `[CMD] ${flashRes.binPath} ${args.join(' ')} (cwd=${workDir})`,
-      ...flashRes.lines,
-      ...classified.hints.map((h) => `[HINT:${h.code}] ${h.title} — ${h.detail}`),
-    ];
+    const classified = success
+      ? { status: 'detected_ecp5' as const, idcodes: [EXPECTED_ECP5_IDCODE], hints: [] }
+      : classifyOpenFpgaLoaderOutput(flashRes.lines);
+    const hintLines = classified.hints.map((h) => `[HINT:${h.code}] ${h.title} — ${h.detail}`);
+    hintLines.forEach((line) => streamer?.writeEvent({ type: 'log', tool: 'openFPGALoader', line }));
+    streamer?.writeEvent({ type: 'stage', stage: 'flash', status: success ? 'success' : 'error' });
+
+    const annotatedLogs = [cmdLine, ...flashRes.lines, ...hintLines];
 
     const job: BuildJobRecord = {
       id: `job_${Date.now()}`,
@@ -1470,13 +1592,18 @@ export function createApp(repo: Ecp5Repository): Express {
       repo.insertBuildJob(job);
     }
 
-    res.json({
+    const responsePayload = {
       success,
       command: commandPreview,
       logs: annotatedLogs,
       hints: classified.hints,
       job: isEphemeral ? undefined : job,
-    });
+    };
+    if (streamer) {
+      streamer.endWithDone(responsePayload);
+    } else {
+      res.json(responsePayload);
+    }
   });
 
   return app;

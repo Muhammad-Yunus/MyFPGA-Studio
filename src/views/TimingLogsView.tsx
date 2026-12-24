@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Clock, Download, Info, ShieldAlert } from 'lucide-react';
 import { BuildJobRecord, BridgeState, FpgaProject } from '../types/fpga';
 import { downloadTextFile } from '../utils/codeGenerators';
@@ -30,6 +30,15 @@ export const TimingLogsView: React.FC<TimingLogsViewProps> = ({ project, buildJo
 
   const activeLogLines = rep.logs[logTab] || [];
   const diagnostics = rep.diagnostics || [];
+  const logPreRef = useRef<HTMLPreElement | null>(null);
+  const stickToBottomRef = useRef(true);
+
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    const el = logPreRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [logTab, activeLogLines.length]);
 
   const statusBadge = (() => {
     if (isRunning) return { label: 'RUNNING', cls: 'bg-amber-500 text-white' };
@@ -381,7 +390,15 @@ export const TimingLogsView: React.FC<TimingLogsViewProps> = ({ project, buildJo
             ))}
           </div>
 
-          <pre className="flex-1 rounded-md border border-[#E2E8F0] bg-[#0F172A] p-3.5 font-mono text-[11.5px] text-slate-200 min-h-[300px] max-h-[460px] overflow-y-auto leading-relaxed whitespace-pre-wrap">
+          <pre
+            ref={logPreRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+              stickToBottomRef.current = dist <= 48;
+            }}
+            className="flex-1 rounded-md border border-[#E2E8F0] bg-[#0F172A] p-3.5 font-mono text-[11.5px] text-slate-200 min-h-[300px] max-h-[460px] overflow-y-auto leading-relaxed whitespace-pre-wrap"
+          >
             {activeLogLines.length > 0
               ? activeLogLines.join('\n')
               : logTab === 'openFPGALoader'

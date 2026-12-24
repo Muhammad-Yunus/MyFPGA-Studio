@@ -716,6 +716,132 @@ export default function App() {
     }
   }, [activeProject.id, bridge.connected, flashOptions, updateActiveProject]);
 
+  const consumeToolchainStream = useCallback(
+    async <T,>(
+      res: Response,
+      projectId: string,
+      onEvent?: {
+        onLog?: (tool: 'yosys' | 'nextpnr' | 'ecppack' | 'openFPGALoader', lines: string[]) => void;
+        onStage?: (stage: PipelineStageId, status: PipelineStageStatus) => void;
+      }
+    ): Promise<T | null> => {
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/x-ndjson') || !res.body) {
+        return (await res.json()) as T;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let donePayload: T | null = null;
+
+      // Batch rapid bursts (e.g. Yosys 1400 lines) smoothly every ~30ms so UI renders line-by-line fluidly
+      const pendingByTool: Record<'yosys' | 'nextpnr' | 'ecppack' | 'openFPGALoader', string[]> = {
+        yosys: [],
+        nextpnr: [],
+        ecppack: [],
+        openFPGALoader: [],
+      };
+      let flushTimer: number | null = null;
+
+      const flushPendingLogs = () => {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        const tools: Array<'yosys' | 'nextpnr' | 'ecppack' | 'openFPGALoader'> = [
+          'yosys',
+          'nextpnr',
+          'ecppack',
+          'openFPGALoader',
+        ];
+        const snapshot: Partial<FpgaProject['buildReport']['logs']> = {};
+        let hasAny = false;
+        for (const t of tools) {
+          if (pendingByTool[t].length > 0) {
+            snapshot[t] = [...pendingByTool[t]];
+            onEvent?.onLog?.(t, snapshot[t]!);
+            pendingByTool[t].length = 0;
+            hasAny = true;
+          }
+        }
+        if (!hasAny) return;
+        updateProjectById(projectId, (p) => ({
+          ...p,
+          buildReport: {
+            ...p.buildReport,
+            logs: {
+              yosys: snapshot.yosys ? [...(p.buildReport.logs.yosys || []), ...snapshot.yosys] : p.buildReport.logs.yosys,
+              nextpnr: snapshot.nextpnr
+                ? [...(p.buildReport.logs.nextpnr || []), ...snapshot.nextpnr]
+                : p.buildReport.logs.nextpnr,
+              ecppack: snapshot.ecppack
+                ? [...(p.buildReport.logs.ecppack || []), ...snapshot.ecppack]
+                : p.buildReport.logs.ecppack,
+              openFPGALoader: snapshot.openFPGALoader
+                ? [...(p.buildReport.logs.openFPGALoader || []), ...snapshot.openFPGALoader]
+                : p.buildReport.logs.openFPGALoader,
+            },
+          },
+        }));
+      };
+
+      const scheduleFlush = () => {
+        if (flushTimer !== null) return;
+        flushTimer = window.setTimeout(flushPendingLogs, 30);
+      };
+
+      const processLine = (rawLine: string) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) return;
+        try {
+          const evt = JSON.parse(trimmed) as
+            | { type: 'log'; tool: 'yosys' | 'nextpnr' | 'ecppack' | 'openFPGALoader'; line: string }
+            | { type: 'stage'; stage: PipelineStageId; status: PipelineStageStatus }
+            | { type: 'done'; payload: T };
+          if (evt.type === 'log') {
+            pendingByTool[evt.tool].push(evt.line);
+            scheduleFlush();
+          } else if (evt.type === 'stage') {
+            flushPendingLogs();
+            onEvent?.onStage?.(evt.stage, evt.status);
+          } else if (evt.type === 'done') {
+            flushPendingLogs();
+            donePayload = evt.payload;
+          }
+        } catch {
+          // Ignore malformed partial chunk
+        }
+      };
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parts = buffer.split('\n');
+          buffer = parts.pop() ?? '';
+          for (let i = 0; i < parts.length; i++) {
+            processLine(parts[i]);
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          processLine(buffer);
+        }
+        flushPendingLogs();
+      } finally {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+      }
+
+      return donePayload;
+    },
+    [updateProjectById]
+  );
+
   const handleFlash = async () => {
     setCanvasDockTab('flash');
     const preflight = verifyProjectPreflight(activeProject, customIpBlocks);
@@ -787,13 +913,24 @@ export default function App() {
 
     if (bridge.hostToolchainAvailable) {
       setRunningStage('flash');
+      updateActiveProject((p) => ({
+        ...p,
+        buildReport: {
+          ...p.buildReport,
+          stageStates: {
+            ...deriveStageStates(p.buildReport),
+            flash: 'running',
+          },
+          logs: { ...p.buildReport.logs, openFPGALoader: [] },
+        },
+      }), `Streaming Flash (${flashOptions.mode.toUpperCase()}) for ${activeProject.filename}...`);
       try {
         await ensureProjectPersisted(activeProject);
         // Ensure bitstream exists first if user jumped straight to Flash
         if ((activeProject.buildReport.stageStates?.bitstream ?? 'idle') !== 'success') {
           const bitRes = await fetch('/api/toolchain/stage', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
             body: JSON.stringify({
               stage: 'bitstream',
               projectId: activeProject.id,
@@ -801,14 +938,26 @@ export default function App() {
               pkg: board.package,
               speedGrade: board.speedGrade,
               files: preflight.generatedFiles,
+              stream: true,
             }),
           });
-          const bitData = (await bitRes.json()) as {
+          const bitData = await consumeToolchainStream<{
             success?: boolean;
             metrics?: ReturnType<typeof parseToolchainLogs>;
             logs?: FpgaProject['buildReport']['logs'];
-          };
-          if (bitRes.ok && bitData.logs) {
+          }>(bitRes, activeProject.id, {
+            onStage: (s, st) => {
+              if (st === 'running') setCanvasDockTab(s);
+              updateActiveProject((p) => ({
+                ...p,
+                buildReport: {
+                  ...p.buildReport,
+                  stageStates: { ...deriveStageStates(p.buildReport), [s]: st },
+                },
+              }));
+            },
+          });
+          if (bitRes.ok && bitData?.logs) {
             updateActiveProject((p) => ({
               ...p,
               buildReport: {
@@ -835,9 +984,10 @@ export default function App() {
           }
         }
 
+        setCanvasDockTab('flash');
         const res = await fetch('/api/toolchain/flash', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
           body: JSON.stringify({
             projectId: activeProject.id,
             mode: flashOptions.mode,
@@ -846,15 +996,26 @@ export default function App() {
             pins: flashOptions.pins?.trim() || undefined,
             cableIndex: flashOptions.cableIndex ?? undefined,
             icestudioCompat: Boolean(flashOptions.icestudioCompat),
+            stream: true,
           }),
         });
-        const data = (await res.json()) as {
+        const data = await consumeToolchainStream<{
           success?: boolean;
           error?: string;
           logs?: string[];
           hints?: DiagnosticHint[];
-        };
-        if (res.ok) {
+        }>(res, activeProject.id, {
+          onStage: (s, st) => {
+            updateActiveProject((p) => ({
+              ...p,
+              buildReport: {
+                ...p.buildReport,
+                stageStates: { ...deriveStageStates(p.buildReport), [s]: st },
+              },
+            }));
+          },
+        });
+        if (res.ok && data) {
           updateActiveProject((p) => ({
             ...p,
             buildReport: {
@@ -871,7 +1032,7 @@ export default function App() {
           setRunningStage(null);
           return;
         }
-        if (data.error) {
+        if (data?.error) {
           updateActiveProject((p) => ({
             ...p,
             buildReport: {
@@ -1040,13 +1201,38 @@ export default function App() {
       return;
     }
 
-    // Path B: Server Host Toolchain available
+    // Path B: Server Host Toolchain available (live NDJSON streaming)
     if (bridge.hostToolchainAvailable) {
+      updateActiveProject((p) => {
+        const curStates = deriveStageStates(p.buildReport);
+        return {
+          ...p,
+          buildReport: {
+            ...p.buildReport,
+            status: 'running',
+            runner: 'host-toolchain',
+            stageStates: {
+              synthesis: stage === 'synthesis' ? 'running' : curStates.synthesis,
+              pnr: stage === 'pnr' ? 'running' : stage === 'synthesis' ? 'idle' : curStates.pnr,
+              bitstream: stage === 'bitstream' ? 'running' : 'idle',
+              flash: 'idle',
+            },
+            diagnostics: preflight.diagnostics,
+            logs: {
+              yosys: stage === 'synthesis' ? [] : p.buildReport.logs.yosys,
+              nextpnr: stage === 'pnr' || stage === 'synthesis' ? [] : p.buildReport.logs.nextpnr,
+              ecppack: stage === 'bitstream' || stage === 'pnr' || stage === 'synthesis' ? [] : p.buildReport.logs.ecppack,
+              openFPGALoader: stage === 'bitstream' ? [] : p.buildReport.logs.openFPGALoader,
+            },
+          },
+        };
+      }, `Streaming ${stageLabels[stage]} on Host Toolchain...`);
+
       try {
         await ensureProjectPersisted(activeProject);
         const res = await fetch('/api/toolchain/stage', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
           body: JSON.stringify({
             stage,
             projectId: activeProject.id,
@@ -1054,16 +1240,31 @@ export default function App() {
             pkg: board.package,
             speedGrade: board.speedGrade,
             files: preflight.generatedFiles,
+            stream: true,
           }),
         });
-        const data = (await res.json()) as {
+        const data = await consumeToolchainStream<{
           success?: boolean;
           error?: string;
           hints?: DiagnosticHint[];
           metrics?: ReturnType<typeof parseToolchainLogs>;
           logs?: FpgaProject['buildReport']['logs'];
-        };
-        if (res.ok && data.metrics && data.logs) {
+        }>(res, activeProject.id, {
+          onStage: (s, st) => {
+            if (st === 'running') {
+              setRunningStage(s);
+              setCanvasDockTab(s);
+            }
+            updateActiveProject((p) => ({
+              ...p,
+              buildReport: {
+                ...p.buildReport,
+                stageStates: { ...deriveStageStates(p.buildReport), [s]: st },
+              },
+            }));
+          },
+        });
+        if (res.ok && data?.metrics && data.logs) {
           updateActiveProject(
             (p) => {
               const prevStates = deriveStageStates(p.buildReport);
