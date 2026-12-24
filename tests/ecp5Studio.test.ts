@@ -1268,6 +1268,25 @@ describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
     }).project;
     proj.nodes = computeCompactTidyLayout(proj.nodes, proj.wires, () => 180, 296);
 
+    // Must fold overly wide 7-rank ring into at most 4 consecutive columns across >= 2 vertical bands
+    const uniqueXs = Array.from(new Set(proj.nodes.map((n) => n.x))).sort((a, b) => a - b);
+    const uniqueYs = Array.from(new Set(proj.nodes.map((n) => n.y))).sort((a, b) => a - b);
+    expect(uniqueXs.length).toBeLessThanOrEqual(4);
+    expect(uniqueYs.length).toBeGreaterThanOrEqual(2);
+    uniqueXs.forEach((xVal, idx) => expect(xVal).toBe(40 + idx * 380));
+
+    // Must preserve logical ring order (NOT break at dff-0 -> dff-1!)
+    const posOf = (id: string) => proj.nodes.find((n) => n.id === id)!;
+    const d0 = posOf('dff-0');
+    const d1 = posOf('dff-1');
+    const d2 = posOf('dff-2');
+    const d3 = posOf('dff-3');
+    const uNot = posOf('not-0');
+    expect(d0.y).toBeLessThan(d2.y); // Band 0 before Band 1
+    expect(d0.x).toBeLessThan(d1.x); // dff-0 left of dff-1
+    expect(d2.x).toBeLessThan(d3.x); // dff-2 left of dff-3
+    expect(d3.x).toBeLessThan(uNot.x); // dff-3 left of not-0
+
     const { rects, wires } = buildRouterInputsFromProject(proj);
     const routedOn = assertValidRouting('ring_dffs [ON]', wires, rects, true);
     assertValidRouting('ring_dffs [OFF]', wires, rects, false);
