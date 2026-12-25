@@ -1,3 +1,32 @@
+export const SCHEMATIC_GRID_SIZE = 20;
+export const SCHEMATIC_NODE_WIDTH = 300; // 15 * 20
+export const SCHEMATIC_HEADER_HEIGHT = 40; // 2 * 20 (includes 1px outer top border)
+export const SCHEMATIC_BODY_PAD_TOP = 10; // row 0 center = node.y + 40 + 10 + 10 = node.y + 60
+export const SCHEMATIC_BODY_PAD_BOTTOM = 10; // total height = 60 + bodyPortsH (exact multiple of 20)
+export const SCHEMATIC_PORT_ROW_HEIGHT = 20; // 1 * 20 (every port & sub-port center on grid)
+export const SCHEMATIC_PORT_STUB_LEN = 20; // 1 * 20 (pin tip at x-20 / x+NODE_WIDTH+20)
+export const SCHEMATIC_COL_STEP = 480; // 24 * 20 (6 exact 20px tracks between adjacent column tips)
+
+export function snapToSchematicGrid(value: number, grid = SCHEMATIC_GRID_SIZE): number {
+  const snapped = Math.round(value / grid) * grid;
+  return snapped === 0 ? 0 : snapped;
+}
+
+function snapFloor(value: number, grid = SCHEMATIC_GRID_SIZE): number {
+  const snapped = Math.floor(value / grid) * grid;
+  return snapped === 0 ? 0 : snapped;
+}
+
+function snapCeil(value: number, grid = SCHEMATIC_GRID_SIZE): number {
+  const snapped = Math.ceil(value / grid) * grid;
+  return snapped === 0 ? 0 : snapped;
+}
+
+export function getSchematicNodeHeight(inputCount: number, outputCount: number): number {
+  const maxRows = Math.max(inputCount, outputCount, 2);
+  return SCHEMATIC_HEADER_HEIGHT + SCHEMATIC_BODY_PAD_TOP + SCHEMATIC_BODY_PAD_BOTTOM + maxRows * SCHEMATIC_PORT_ROW_HEIGHT;
+}
+
 export interface NodeRect {
   id: string;
   x1: number;
@@ -65,6 +94,7 @@ class SegmentRegistry {
   hSegs: HSegment[] = [];
   vSegs: VSegment[] = [];
   private stubGuards: HSegment[] = [];
+  private bends: Array<{ x: number; y: number; netKey: string }> = [];
 
   addPortStubGuard(x1: number, x2: number, y: number, netKey: string): void {
     const lo = Math.min(x1, x2);
@@ -95,6 +125,79 @@ class SegmentRegistry {
         });
       }
     }
+    for (let i = 1; i < pts.length - 1; i++) {
+      const [bx, by] = pts[i];
+      this.bends.push({ x: bx, y: by, netKey });
+    }
+  }
+
+  /**
+   * Returns true if point (x, y) touches any segment, stub guard, or bend
+   * belonging to a DIFFERENT netKey (prevents kissing corners & fake T-junctions).
+   */
+  hasOtherNetAtPoint(x: number, y: number, netKey: string): boolean {
+    for (let i = 0; i < this.hSegs.length; i++) {
+      const s = this.hSegs[i];
+      if (s.y === y && s.netKey !== netKey && x >= s.x1 && x <= s.x2) return true;
+    }
+    for (let i = 0; i < this.stubGuards.length; i++) {
+      const s = this.stubGuards[i];
+      if (s.y === y && s.netKey !== netKey && x >= s.x1 && x <= s.x2) return true;
+    }
+    for (let i = 0; i < this.vSegs.length; i++) {
+      const s = this.vSegs[i];
+      if (s.x === x && s.netKey !== netKey && y >= s.y1 && y <= s.y2) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Returns true if a closed orthogonal segment runs over an existing 90-degree bend
+   * vertex belonging to a DIFFERENT netKey (prevents fake T/4-way junctions).
+   */
+  hasOtherNetBendOnSegment(
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    netKey: string
+  ): boolean {
+    if (ay === by) {
+      const x1 = Math.min(ax, bx);
+      const x2 = Math.max(ax, bx);
+      for (let i = 0; i < this.bends.length; i++) {
+        const b = this.bends[i];
+        if (b.netKey !== netKey && b.y === ay && b.x >= x1 && b.x <= x2) return true;
+      }
+      return false;
+    }
+    if (ax === bx) {
+      const y1 = Math.min(ay, by);
+      const y2 = Math.max(ay, by);
+      for (let i = 0; i < this.bends.length; i++) {
+        const b = this.bends[i];
+        if (b.netKey !== netKey && b.x === ax && b.y >= y1 && b.y <= y2) return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  /**
+   * Returns true if a simplified polyline introduces any kissing corner or fake
+   * T/4-way junction with a DIFFERENT netKey.
+   */
+  hasOtherNetCornerCollision(pts: Array<[number, number]>, netKey: string): boolean {
+    for (let i = 1; i < pts.length - 1; i++) {
+      const [bx, by] = pts[i];
+      if (this.hasOtherNetAtPoint(bx, by, netKey)) return true;
+    }
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [ax, ay] = pts[i];
+      const [bx, by] = pts[i + 1];
+      if (this.hasOtherNetBendOnSegment(ax, ay, bx, by, netKey)) return true;
+    }
+    return false;
   }
 
   /**
@@ -277,9 +380,9 @@ class SegmentRegistry {
   }
 }
 
-const NODE_CLEARANCE = 14;
-const TRACK_SPACING = 9;
-const MIN_PORT_ESCAPE = 10;
+const NODE_CLEARANCE = SCHEMATIC_GRID_SIZE;
+const TRACK_SPACING = SCHEMATIC_GRID_SIZE;
+const MIN_PORT_ESCAPE = SCHEMATIC_GRID_SIZE;
 
 function isPointInsideRect(x: number, y: number, r: NodeRect): boolean {
   return x > r.x1 && x < r.x2 && y > r.y1 && y < r.y2;
@@ -298,7 +401,7 @@ function isSegmentClear(
     if (minY === maxY) return true;
     for (let i = 0; i < obstacles.length; i++) {
       const r = obstacles[i];
-      if (ax > r.x1 && ax < r.x2 && maxY > r.y1 && minY < r.y2) return false;
+      if (ax > r.x1 - 1 && ax < r.x2 + 1 && maxY > r.y1 - 1 && minY < r.y2 + 1) return false;
     }
     return true;
   }
@@ -308,7 +411,7 @@ function isSegmentClear(
     if (minX === maxX) return true;
     for (let i = 0; i < obstacles.length; i++) {
       const r = obstacles[i];
-      if (ay > r.y1 && ay < r.y2 && maxX > r.x1 && minX < r.x2) return false;
+      if (ay > r.y1 - 1 && ay < r.y2 + 1 && maxX > r.x1 - 1 && minX < r.x2 + 1) return false;
     }
     return true;
   }
@@ -359,12 +462,12 @@ export function buildSimpleOrthogonalPreview(
   x2: number,
   y2: number
 ): string {
-  const rx1 = Math.round(x1);
-  const ry1 = Math.round(y1);
-  const rx2 = Math.round(x2);
-  const ry2 = Math.round(y2);
-  if (rx2 > rx1 + 16) {
-    const midX = Math.round((rx1 + rx2) / 2);
+  const rx1 = snapToSchematicGrid(x1);
+  const ry1 = snapToSchematicGrid(y1);
+  const rx2 = snapToSchematicGrid(x2);
+  const ry2 = snapToSchematicGrid(y2);
+  if (rx2 > rx1 + SCHEMATIC_GRID_SIZE) {
+    const midX = snapToSchematicGrid((rx1 + rx2) / 2);
     return ptsToPath([
       [rx1, ry1],
       [midX, ry1],
@@ -372,13 +475,13 @@ export function buildSimpleOrthogonalPreview(
       [rx2, ry2],
     ]).d;
   }
-  const midY = Math.round((ry1 + ry2) / 2);
+  const midY = snapToSchematicGrid((ry1 + ry2) / 2);
   return ptsToPath([
     [rx1, ry1],
-    [rx1 + 16, ry1],
-    [rx1 + 16, midY],
-    [rx2 - 16, midY],
-    [rx2 - 16, ry2],
+    [rx1 + SCHEMATIC_GRID_SIZE, ry1],
+    [rx1 + SCHEMATIC_GRID_SIZE, midY],
+    [rx2 - SCHEMATIC_GRID_SIZE, midY],
+    [rx2 - SCHEMATIC_GRID_SIZE, ry2],
     [rx2, ry2],
   ]).d;
 }
@@ -478,29 +581,33 @@ function allocateCorridorTracks(
   leftBound: number,
   rightBound: number,
   count: number,
-  desiredSpacing: number
+  _desiredSpacing: number
 ): number[] | null {
   if (count <= 0) return [];
-  const width = rightBound - leftBound;
-  if (count === 1) {
-    return [Math.round((leftBound + rightBound) / 2)];
+  const first = snapCeil(leftBound);
+  const last = snapFloor(rightBound);
+  const available: number[] = [];
+  for (let gx = first; gx <= last; gx += SCHEMATIC_GRID_SIZE) {
+    available.push(gx);
   }
-
-  const maxEvenSpacing = Math.floor(width / (count + 1));
-  if (maxEvenSpacing < 5) {
-    // Corridor is too narrow to keep all tracks separated by >= 5px
+  if (available.length < count) {
+    // Not enough exact 20px grid lines inside this corridor; let Hanan A* detour on outer grid tracks
     return null;
   }
-
-  const spacing = Math.min(desiredSpacing, Math.max(5, maxEvenSpacing));
-  const totalSpan = spacing * (count - 1);
-  const startX = Math.round(leftBound + (width - totalSpan) / 2);
-
-  const tracks: number[] = [];
-  for (let i = 0; i < count; i++) {
-    tracks.push(startX + i * spacing);
+  if (count === 1) {
+    const center = (leftBound + rightBound) / 2;
+    let best = available[0];
+    for (let i = 1; i < available.length; i++) {
+      if (Math.abs(available[i] - center) < Math.abs(best - center)) best = available[i];
+    }
+    return [best];
   }
-  return tracks;
+  if (count === available.length) {
+    return available;
+  }
+  // Center `count` consecutive exact grid tracks inside `available`
+  const startIdx = Math.floor((available.length - count) / 2);
+  return available.slice(startIdx, startIdx + count);
 }
 
 function runNetAwareHananAStar(
@@ -515,87 +622,108 @@ function runNetAwareHananAStar(
   autoRoute: boolean,
   wireIndex: number
 ): Array<[number, number]> | null {
-  const xSet = new Set<number>([sx, tx]);
-  const ySet = new Set<number>([sy, ty]);
+  const sxg = snapToSchematicGrid(sx);
+  const syg = snapToSchematicGrid(sy);
+  const txg = snapToSchematicGrid(tx);
+  const tyg = snapToSchematicGrid(ty);
 
-  let minX = Math.min(sx, tx);
-  let maxX = Math.max(sx, tx);
-  let minY = Math.min(sy, ty);
-  let maxY = Math.max(sy, ty);
+  const xSet = new Set<number>([sxg, txg]);
+  const ySet = new Set<number>([syg, tyg]);
 
+  let minX = Math.min(sxg, txg);
+  let maxX = Math.max(sxg, txg);
+  let minY = Math.min(syg, tyg);
+  let maxY = Math.max(syg, tyg);
+
+  // Snap obstacle bounds outward to exact 20px grid lines
   for (let i = 0; i < obstacles.length; i++) {
     const r = obstacles[i];
-    xSet.add(r.x1);
-    xSet.add(r.x2);
-    ySet.add(r.y1);
-    ySet.add(r.y2);
-    minX = Math.min(minX, r.x1);
-    maxX = Math.max(maxX, r.x2);
-    minY = Math.min(minY, r.y1);
-    maxY = Math.max(maxY, r.y2);
+    const rx1 = snapFloor(r.x1);
+    const rx2 = snapCeil(r.x2);
+    const ry1 = snapFloor(r.y1);
+    const ry2 = snapCeil(r.y2);
+    xSet.add(rx1);
+    xSet.add(rx2);
+    ySet.add(ry1);
+    ySet.add(ry2);
+    minX = Math.min(minX, rx1);
+    maxX = Math.max(maxX, rx2);
+    minY = Math.min(minY, ry1);
+    maxY = Math.max(maxY, ry2);
   }
 
-  // Add parallel offset lanes near obstacle edges so distinct nets stack cleanly outside blocks
-  const trackOffsets = autoRoute ? [0, TRACK_SPACING, TRACK_SPACING * 2] : [0, TRACK_SPACING];
+  // Add parallel 20px-grid offset lanes outside every obstacle boundary
+  const maxLane = autoRoute ? 3 : 2;
   for (let i = 0; i < obstacles.length; i++) {
     const r = obstacles[i];
-    for (let k = 1; k < trackOffsets.length; k++) {
-      const off = trackOffsets[k];
-      xSet.add(r.x1 - off);
-      xSet.add(r.x2 + off);
-      ySet.add(r.y1 - off);
-      ySet.add(r.y2 + off);
+    const rx1 = snapFloor(r.x1);
+    const rx2 = snapCeil(r.x2);
+    const ry1 = snapFloor(r.y1);
+    const ry2 = snapCeil(r.y2);
+    for (let k = 1; k <= maxLane; k++) {
+      const off = k * SCHEMATIC_GRID_SIZE;
+      xSet.add(rx1 - off);
+      xSet.add(rx2 + off);
+      ySet.add(ry1 - off);
+      ySet.add(ry2 + off);
     }
   }
 
-  // Add outer bounding-box tracks, stepping dynamically past already-occupied lanes
-  const outerBase = 20;
-  for (let lane = 0; lane < 8; lane++) {
-    const off = outerBase + lane * TRACK_SPACING;
+  // Add outer bounding-box grid tracks, stepping dynamically past already-occupied lanes
+  for (let lane = 1; lane <= 10; lane++) {
+    const off = lane * SCHEMATIC_GRID_SIZE;
     const candTop = minY - off;
     const candBot = maxY + off;
-    if (registry.isHTrackFree(candTop, minX - off, maxX + off, netKey) || lane < 2) {
+    if (registry.isHTrackFree(candTop, minX - off, maxX + off, netKey) || lane <= 3) {
       ySet.add(candTop);
     }
-    if (registry.isHTrackFree(candBot, minX - off, maxX + off, netKey) || lane < 2) {
+    if (registry.isHTrackFree(candBot, minX - off, maxX + off, netKey) || lane <= 3) {
       ySet.add(candBot);
     }
-    if (lane < 4) {
+    if (lane <= 5) {
       xSet.add(minX - off);
       xSet.add(maxX + off);
     }
   }
 
-  // Add same-net existing trunk coordinates for clean T-junction sharing
+  // Add same-net existing on-grid trunk coordinates for clean T-junction sharing
   if (autoRoute) {
     const sameXs = registry.getSameNetXs(netKey);
-    for (let i = 0; i < sameXs.length; i++) xSet.add(sameXs[i]);
+    for (let i = 0; i < sameXs.length; i++) xSet.add(snapToSchematicGrid(sameXs[i]));
     const sameYs = registry.getSameNetYs(netKey);
-    for (let i = 0; i < sameYs.length; i++) ySet.add(sameYs[i]);
+    for (let i = 0; i < sameYs.length; i++) ySet.add(snapToSchematicGrid(sameYs[i]));
   }
 
-  // Add centered midpoint tracks in wide gaps between sorted obstacle boundaries
+  // Populate exact 20px grid lines inside gaps between sorted obstacle boundaries
   const obsXs = Array.from(xSet).sort((a, b) => a - b);
   for (let i = 0; i < obsXs.length - 1; i++) {
     const gap = obsXs[i + 1] - obsXs[i];
-    if (gap >= 24) {
-      const mid = Math.round((obsXs[i] + obsXs[i + 1]) / 2);
+    if (gap >= SCHEMATIC_GRID_SIZE * 2) {
+      const mid = snapToSchematicGrid((obsXs[i] + obsXs[i + 1]) / 2);
       xSet.add(mid);
-      if (gap >= 44) {
-        xSet.add(mid - TRACK_SPACING);
-        xSet.add(mid + TRACK_SPACING);
+      if (gap >= SCHEMATIC_GRID_SIZE * 3) {
+        xSet.add(mid - SCHEMATIC_GRID_SIZE);
+        xSet.add(mid + SCHEMATIC_GRID_SIZE);
+      }
+      if (gap >= SCHEMATIC_GRID_SIZE * 5) {
+        xSet.add(mid - SCHEMATIC_GRID_SIZE * 2);
+        xSet.add(mid + SCHEMATIC_GRID_SIZE * 2);
       }
     }
   }
   const obsYs = Array.from(ySet).sort((a, b) => a - b);
   for (let i = 0; i < obsYs.length - 1; i++) {
     const gap = obsYs[i + 1] - obsYs[i];
-    if (gap >= 24) {
-      const mid = Math.round((obsYs[i] + obsYs[i + 1]) / 2);
+    if (gap >= SCHEMATIC_GRID_SIZE * 2) {
+      const mid = snapToSchematicGrid((obsYs[i] + obsYs[i + 1]) / 2);
       ySet.add(mid);
-      if (gap >= 44) {
-        ySet.add(mid - TRACK_SPACING);
-        ySet.add(mid + TRACK_SPACING);
+      if (gap >= SCHEMATIC_GRID_SIZE * 3) {
+        ySet.add(mid - SCHEMATIC_GRID_SIZE);
+        ySet.add(mid + SCHEMATIC_GRID_SIZE);
+      }
+      if (gap >= SCHEMATIC_GRID_SIZE * 5) {
+        ySet.add(mid - SCHEMATIC_GRID_SIZE * 2);
+        ySet.add(mid + SCHEMATIC_GRID_SIZE * 2);
       }
     }
   }
@@ -614,15 +742,15 @@ function runNetAwareHananAStar(
     return Array.from(new Set([...pinned, ...rest])).sort((a, b) => a - b);
   };
 
-  const xs = dedupeSorted(xSet, sx, tx, 90);
-  const ys = dedupeSorted(ySet, sy, ty, 90);
+  const xs = dedupeSorted(xSet, sxg, txg, 96);
+  const ys = dedupeSorted(ySet, syg, tyg, 96);
   const nx = xs.length;
   const ny = ys.length;
 
-  const sxi = xs.indexOf(sx);
-  const syi = ys.indexOf(sy);
-  const txi = xs.indexOf(tx);
-  const tyi = ys.indexOf(ty);
+  const sxi = xs.indexOf(sxg);
+  const syi = ys.indexOf(syg);
+  const txi = xs.indexOf(txg);
+  const tyi = ys.indexOf(tyg);
   if (sxi === -1 || syi === -1 || txi === -1 || tyi === -1) return null;
 
   // State = ((yi * nx + xi) * 2 + dir), dir: 0 = horizontal, 1 = vertical
@@ -681,6 +809,7 @@ function runNetAwareHananAStar(
   const CROSSING_COST = 360;
   const NEAR_PARALLEL_WEIGHT = 45;
   const OVERLAP_SOFT_COST = 1_000_000;
+  const CORNER_COLLISION_SOFT_COST = 500_000;
   const SAME_NET_FACTOR = autoRoute ? 0.14 : 0.65;
   // Tiny deterministic tie-breaker so independent wires spread across free corridors
   const TIE_EPS = (wireIndex % 7) * 0.01;
@@ -700,8 +829,13 @@ function runNetAwareHananAStar(
     const yi = (cell - xi) / nx;
 
     if (xi === txi && yi === tyi) {
+      // Arriving vertically creates a 90-degree bend at (tx, ty) into the horizontal target stub
+      const endBendCollision = dir === 1 && registry.hasOtherNetAtPoint(tx, ty, netKey);
+      if (strictNoOverlap && endBendCollision) continue;
       // Strongly prefer arriving horizontally (dir === 0) into target port escape
-      const endPenalty = dir === 1 ? BEND_COST * 1.4 : 0;
+      const endPenalty =
+        (dir === 1 ? BEND_COST * 1.4 : 0) +
+        (endBendCollision ? CORNER_COLLISION_SOFT_COST : 0);
       const total = gScore[u] + endPenalty;
       if (total < goalCost) {
         goalCost = total;
@@ -715,15 +849,22 @@ function runNetAwareHananAStar(
 
     const cx = xs[xi];
     const cy = ys[yi];
+    const isStart = parent[u] === -1;
 
     // Horizontal steps: xi - 1, xi + 1
     for (const nxi of [xi - 1, xi + 1]) {
       if (nxi < 0 || nxi >= nx) continue;
+      // Never backtrack left directly into our own source exit stub
+      if (isStart && nxi < xi) continue;
+      // Never arrive horizontally from the right onto the target escape point (would double back over input pin stub)
+      if (nxi === txi && yi === tyi && xi > nxi) continue;
       const nxp = xs[nxi];
       if (!isSegmentClear(cx, cy, nxp, cy, obstacles)) continue;
 
       const overlapsOther = registry.hasOtherNetOverlap(cx, cy, nxp, cy, netKey);
-      if (strictNoOverlap && overlapsOther) continue;
+      const bendCollision = dir === 1 && registry.hasOtherNetAtPoint(cx, cy, netKey);
+      const segHitsBend = registry.hasOtherNetBendOnSegment(cx, cy, nxp, cy, netKey);
+      if (strictNoOverlap && (overlapsOther || bendCollision || segHitsBend)) continue;
 
       const v = (yi * nx + nxi) * 2 + 0;
       if (closed[v]) continue;
@@ -741,6 +882,7 @@ function runNetAwareHananAStar(
         crossings * CROSSING_COST +
         nearPar * NEAR_PARALLEL_WEIGHT +
         (overlapsOther ? OVERLAP_SOFT_COST : 0) +
+        (bendCollision || segHitsBend ? CORNER_COLLISION_SOFT_COST : 0) +
         TIE_EPS;
 
       const ng = gScore[u] + stepCost;
@@ -760,7 +902,9 @@ function runNetAwareHananAStar(
       if (!isSegmentClear(cx, cy, cx, nyp, obstacles)) continue;
 
       const overlapsOther = registry.hasOtherNetOverlap(cx, cy, cx, nyp, netKey);
-      if (strictNoOverlap && overlapsOther) continue;
+      const bendCollision = dir === 0 && registry.hasOtherNetAtPoint(cx, cy, netKey);
+      const segHitsBend = registry.hasOtherNetBendOnSegment(cx, cy, cx, nyp, netKey);
+      if (strictNoOverlap && (overlapsOther || bendCollision || segHitsBend)) continue;
 
       const v = (nyi * nx + xi) * 2 + 1;
       if (closed[v]) continue;
@@ -778,6 +922,7 @@ function runNetAwareHananAStar(
         crossings * CROSSING_COST +
         nearPar * NEAR_PARALLEL_WEIGHT +
         (overlapsOther ? OVERLAP_SOFT_COST : 0) +
+        (bendCollision || segHitsBend ? CORNER_COLLISION_SOFT_COST : 0) +
         TIE_EPS;
 
       const ng = gScore[u] + stepCost;
@@ -815,15 +960,24 @@ function findFreeVerticalX(
   minX: number,
   maxX: number
 ): number | null {
+  const pref = snapToSchematicGrid(preferredX);
   const lo = Math.min(y1, y2);
   const hi = Math.max(y1, y2);
+  const gridMin = snapCeil(minX);
+  const gridMax = snapFloor(maxX);
   for (let step = 0; step < 30; step++) {
-    const candidates = step === 0 ? [preferredX] : [preferredX + step * 7, preferredX - step * 7];
+    const candidates =
+      step === 0
+        ? [pref]
+        : [pref + step * SCHEMATIC_GRID_SIZE, pref - step * SCHEMATIC_GRID_SIZE];
     for (const cx of candidates) {
-      if (cx < minX || cx > maxX) continue;
+      if (cx < gridMin || cx > gridMax) continue;
       if (
         isSegmentClear(cx, lo, cx, hi, obstacles) &&
-        registry.isVTrackFree(cx, lo, hi, netKey)
+        registry.isVTrackFree(cx, lo, hi, netKey) &&
+        !registry.hasOtherNetAtPoint(cx, lo, netKey) &&
+        !registry.hasOtherNetAtPoint(cx, hi, netKey) &&
+        !registry.hasOtherNetBendOnSegment(cx, lo, cx, hi, netKey)
       ) {
         return cx;
       }
@@ -841,47 +995,129 @@ function computeOuterFallbackPath(
   registry: SegmentRegistry,
   netKey: string
 ): Array<[number, number]> {
-  const allMinY = Math.min(...baseRects.map((r) => r.y1), ry1, ry2);
-  const allMaxY = Math.max(...baseRects.map((r) => r.y2), ry1, ry2);
+  const allMinY = snapFloor(Math.min(...baseRects.map((r) => r.y1), ry1, ry2));
+  const allMaxY = snapCeil(Math.max(...baseRects.map((r) => r.y2), ry1, ry2));
 
-  // Pick a guaranteed-free vertical exit X just right of source port
-  let exitX = rx1 + 14;
-  let enterX = rx2 - 14;
+  let exitX = snapToSchematicGrid(rx1);
+  let enterX = snapToSchematicGrid(rx2);
 
-  // Choose top or bottom outer channel based on which is closer to port Ys
+  // Choose top or bottom outer grid channel based on which is closer to port Ys
   const distTop = Math.abs(ry1 - allMinY) + Math.abs(ry2 - allMinY);
   const distBot = Math.abs(ry1 - allMaxY) + Math.abs(ry2 - allMaxY);
   const goTop = distTop <= distBot;
 
-  let outerY = goTop ? allMinY - 24 : allMaxY + 24;
-  for (let lane = 0; lane < 200; lane++) {
-    const candY = goTop ? allMinY - 24 - lane * TRACK_SPACING : allMaxY + 24 + lane * TRACK_SPACING;
-    if (registry.isHTrackFree(candY, Math.min(exitX, enterX) - 200, Math.max(exitX, enterX) + 200, netKey)) {
+  let outerY = goTop ? allMinY - SCHEMATIC_GRID_SIZE : allMaxY + SCHEMATIC_GRID_SIZE;
+  const spanMinX = Math.min(rx1, rx2) - 240;
+  const spanMaxX = Math.max(rx1, rx2) + 240;
+  for (let lane = 1; lane <= 200; lane++) {
+    const candY = goTop
+      ? allMinY - lane * SCHEMATIC_GRID_SIZE
+      : allMaxY + lane * SCHEMATIC_GRID_SIZE;
+    if (
+      registry.isHTrackFree(candY, spanMinX, spanMaxX, netKey) &&
+      !registry.hasOtherNetBendOnSegment(spanMinX, candY, spanMaxX, candY, netKey)
+    ) {
       outerY = candY;
       break;
     }
   }
 
-  for (let lane = 0; lane < 60; lane++) {
-    const candExit = rx1 + 12 + lane * 6;
+  let foundExit = false;
+  for (let lane = 1; lane < 60; lane++) {
+    const candExit = snapCeil(rx1) + lane * SCHEMATIC_GRID_SIZE;
     if (
+      isSegmentClear(rx1, ry1, candExit, ry1, baseRects) &&
       isSegmentClear(candExit, Math.min(ry1, outerY), candExit, Math.max(ry1, outerY), baseRects) &&
-      registry.isVTrackFree(candExit, Math.min(ry1, outerY), Math.max(ry1, outerY), netKey)
+      !registry.hasOtherNetOverlap(rx1, ry1, candExit, ry1, netKey) &&
+      !registry.hasOtherNetBendOnSegment(rx1, ry1, candExit, ry1, netKey) &&
+      registry.isVTrackFree(candExit, Math.min(ry1, outerY), Math.max(ry1, outerY), netKey) &&
+      !registry.hasOtherNetAtPoint(candExit, ry1, netKey) &&
+      !registry.hasOtherNetAtPoint(candExit, outerY, netKey) &&
+      !registry.hasOtherNetBendOnSegment(candExit, Math.min(ry1, outerY), candExit, Math.max(ry1, outerY), netKey)
     ) {
       exitX = candExit;
+      foundExit = true;
       break;
     }
   }
-  for (let lane = 0; lane < 60; lane++) {
-    const candEnter = rx2 - 12 - lane * 6;
+  if (!foundExit) {
+    // Prefer a non-overlapping track even if corner spacing must relax, NEVER cross a block!
+    for (let lane = 1; lane < 60; lane++) {
+      const candExit = snapCeil(rx1) + lane * SCHEMATIC_GRID_SIZE;
+      if (
+        isSegmentClear(rx1, ry1, candExit, ry1, baseRects) &&
+        isSegmentClear(candExit, Math.min(ry1, outerY), candExit, Math.max(ry1, outerY), baseRects) &&
+        !registry.hasOtherNetOverlap(rx1, ry1, candExit, ry1, netKey) &&
+        registry.isVTrackFree(candExit, Math.min(ry1, outerY), Math.max(ry1, outerY), netKey)
+      ) {
+        exitX = candExit;
+        foundExit = true;
+        break;
+      }
+    }
+  }
+  if (!foundExit) {
+    for (let lane = 1; lane < 60; lane++) {
+      const candExit = snapCeil(rx1) + lane * SCHEMATIC_GRID_SIZE;
+      if (
+        isSegmentClear(rx1, ry1, candExit, ry1, baseRects) &&
+        isSegmentClear(candExit, Math.min(ry1, outerY), candExit, Math.max(ry1, outerY), baseRects)
+      ) {
+        exitX = candExit;
+        foundExit = true;
+        break;
+      }
+    }
+  }
+  if (!foundExit) exitX = snapCeil(rx1) + MIN_PORT_ESCAPE;
+
+  let foundEnter = false;
+  for (let lane = 1; lane < 60; lane++) {
+    const candEnter = snapFloor(rx2) - lane * SCHEMATIC_GRID_SIZE;
     if (
+      isSegmentClear(candEnter, ry2, rx2, ry2, baseRects) &&
       isSegmentClear(candEnter, Math.min(ry2, outerY), candEnter, Math.max(ry2, outerY), baseRects) &&
-      registry.isVTrackFree(candEnter, Math.min(ry2, outerY), Math.max(ry2, outerY), netKey)
+      !registry.hasOtherNetOverlap(candEnter, ry2, rx2, ry2, netKey) &&
+      !registry.hasOtherNetBendOnSegment(candEnter, ry2, rx2, ry2, netKey) &&
+      registry.isVTrackFree(candEnter, Math.min(ry2, outerY), Math.max(ry2, outerY), netKey) &&
+      !registry.hasOtherNetAtPoint(candEnter, ry2, netKey) &&
+      !registry.hasOtherNetAtPoint(candEnter, outerY, netKey) &&
+      !registry.hasOtherNetBendOnSegment(candEnter, Math.min(ry2, outerY), candEnter, Math.max(ry2, outerY), netKey)
     ) {
       enterX = candEnter;
+      foundEnter = true;
       break;
     }
   }
+  if (!foundEnter) {
+    for (let lane = 1; lane < 60; lane++) {
+      const candEnter = snapFloor(rx2) - lane * SCHEMATIC_GRID_SIZE;
+      if (
+        isSegmentClear(candEnter, ry2, rx2, ry2, baseRects) &&
+        isSegmentClear(candEnter, Math.min(ry2, outerY), candEnter, Math.max(ry2, outerY), baseRects) &&
+        !registry.hasOtherNetOverlap(candEnter, ry2, rx2, ry2, netKey) &&
+        registry.isVTrackFree(candEnter, Math.min(ry2, outerY), Math.max(ry2, outerY), netKey)
+      ) {
+        enterX = candEnter;
+        foundEnter = true;
+        break;
+      }
+    }
+  }
+  if (!foundEnter) {
+    for (let lane = 1; lane < 60; lane++) {
+      const candEnter = snapFloor(rx2) - lane * SCHEMATIC_GRID_SIZE;
+      if (
+        isSegmentClear(candEnter, ry2, rx2, ry2, baseRects) &&
+        isSegmentClear(candEnter, Math.min(ry2, outerY), candEnter, Math.max(ry2, outerY), baseRects)
+      ) {
+        enterX = candEnter;
+        foundEnter = true;
+        break;
+      }
+    }
+  }
+  if (!foundEnter) enterX = snapFloor(rx2) - MIN_PORT_ESCAPE;
 
   return [
     [rx1, ry1],
@@ -989,24 +1225,27 @@ export function routeSchematicWires(
   const resultMap = new Map<string, RoutedWireResult>();
   const registry = new SegmentRegistry();
 
-  // Fast O(N) path while actively dragging a node at 60fps — still spreads tracks per corridor
+  // Fast O(N) path while actively dragging a node at 60fps — snaps tracks strictly to 20px grid
   if (fastDragMode || baseRects.length === 0) {
     const corridorCount = new Map<string, number>();
     for (let i = 0; i < wires.length; i++) {
       const w = wires[i];
-      const rx1 = Math.round(w.p1.x);
-      const ry1 = Math.round(w.p1.y);
-      const rx2 = Math.round(w.p2.x);
-      const ry2 = Math.round(w.p2.y);
+      const rx1 = snapToSchematicGrid(w.p1.x);
+      const ry1 = snapToSchematicGrid(w.p1.y);
+      const rx2 = snapToSchematicGrid(w.p2.x);
+      const ry2 = snapToSchematicGrid(w.p2.y);
 
       let pts: Array<[number, number]>;
-      if (rx2 > rx1 + 24) {
+      if (rx2 >= rx1 + MIN_PORT_ESCAPE * 2) {
         const ck = `${Math.round(rx1 / 80)}:${Math.round(rx2 / 80)}`;
         const slot = corridorCount.get(ck) ?? 0;
         corridorCount.set(ck, slot + 1);
-        const offset = (slot % 7 - 3) * 6;
-        const midX = Math.round(
-          Math.max(rx1 + 10, Math.min(rx2 - 10, (rx1 + rx2) / 2 + offset))
+        const offset = ((slot % 5) - 2) * SCHEMATIC_GRID_SIZE;
+        const midX = snapToSchematicGrid(
+          Math.max(
+            rx1 + MIN_PORT_ESCAPE,
+            Math.min(rx2 - MIN_PORT_ESCAPE, snapToSchematicGrid((rx1 + rx2) / 2) + offset)
+          )
         );
         pts = [
           [rx1, ry1],
@@ -1015,9 +1254,9 @@ export function routeSchematicWires(
           [rx2, ry2],
         ];
       } else {
-        const exitX = rx1 + 14 + (i % 5) * 6;
-        const enterX = rx2 - 14 - (i % 5) * 6;
-        const midY = Math.round((ry1 + ry2) / 2 + ((i % 5) - 2) * 8);
+        const exitX = rx1 + MIN_PORT_ESCAPE + (i % 3) * SCHEMATIC_GRID_SIZE;
+        const enterX = rx2 - MIN_PORT_ESCAPE - (i % 3) * SCHEMATIC_GRID_SIZE;
+        const midY = snapToSchematicGrid((ry1 + ry2) / 2) + (((i % 5) - 2) * SCHEMATIC_GRID_SIZE);
         pts = [
           [rx1, ry1],
           [exitX, ry1],
@@ -1046,18 +1285,19 @@ export function routeSchematicWires(
   const normalized: NormalizedWire[] = wires.map((wire, index) => ({
     wire,
     index,
-    rx1: Math.round(wire.p1.x),
-    ry1: Math.round(wire.p1.y),
-    rx2: Math.round(wire.p2.x),
-    ry2: Math.round(wire.p2.y),
+    rx1: snapToSchematicGrid(wire.p1.x),
+    ry1: snapToSchematicGrid(wire.p1.y),
+    rx2: snapToSchematicGrid(wire.p2.x),
+    ry2: snapToSchematicGrid(wire.p2.y),
   }));
 
   const unrouted: NormalizedWire[] = [];
 
-  // Pre-reserve short port exit/entry stub zones so no other net ever routes collinearly across a port tip
+  // Pre-reserve port exit/entry stub zones PLUS mandatory 1-grid straight escape segments
+  // so no other net ever routes collinearly across a pin stub or bends on top of a pin escape
   for (const nw of normalized) {
-    registry.addPortStubGuard(nw.rx1, nw.rx1 + 8, nw.ry1, nw.wire.netKey);
-    registry.addPortStubGuard(nw.rx2 - 8, nw.rx2, nw.ry2, nw.wire.netKey);
+    registry.addPortStubGuard(nw.rx1 - SCHEMATIC_GRID_SIZE, nw.rx1 + MIN_PORT_ESCAPE, nw.ry1, nw.wire.netKey);
+    registry.addPortStubGuard(nw.rx2 - MIN_PORT_ESCAPE, nw.rx2 + SCHEMATIC_GRID_SIZE, nw.ry2, nw.wire.netKey);
   }
 
   // Phase 1: Straight horizontal obstacle-free wires claim direct 0-bend line first
@@ -1160,30 +1400,17 @@ export function routeSchematicWires(
       ? orderCorridorNets(netGroups)
       : [...netGroups].sort((a, b) => a.repSy - b.repSy);
 
-    // Reserve clean straight horizontal escape run outside both source & target ports
-    const rawGap = bucket.right - bucket.left;
-    const escape = orderedGroups.length >= 6 ? 6 : orderedGroups.length >= 4 ? 8 : MIN_PORT_ESCAPE;
-    const usableLeft = bucket.left + escape;
-    const usableRight = bucket.right - escape;
+    // ALWAYS reserve mandatory 1-grid (20px) straight horizontal escape outside BOTH source & target port tips
+    const usableLeft = bucket.left + MIN_PORT_ESCAPE;
+    const usableRight = bucket.right - MIN_PORT_ESCAPE;
 
-    // If corridor is wide enough, assign unique non-overlapping tracks
-    let tracks =
+    const tracks =
       usableRight >= usableLeft
         ? allocateCorridorTracks(usableLeft, usableRight, orderedGroups.length, TRACK_SPACING)
         : null;
 
-    // Shrink escape slightly if a dense bus corridor still needs room (never below 4px)
-    if (!tracks && rawGap >= orderedGroups.length * 5 + 8) {
-      tracks = allocateCorridorTracks(
-        bucket.left + 4,
-        bucket.right - 4,
-        orderedGroups.length,
-        7
-      );
-    }
-
     if (!tracks) {
-      // Very dense corridor: route via full net-aware Hanan A* (uses upper/lower channels automatically)
+      // Corridor too dense for direct tracks while honoring mandatory 20px pin escapes: defer to A* outer channels
       for (const nw of bucket.items) deferredToAStar.push(nw);
       continue;
     }
@@ -1195,19 +1422,27 @@ export function routeSchematicWires(
         (r) => !isPointInsideRect(bucket.left, g.repSy, r)
       );
 
-      // Verify none of the wires in this net group collide with an already-placed Phase 1/2 segment
-      const canUseTrack = g.wires.every(
-        (entry) =>
+      // Verify none of the wires in this net group collide with or kiss an already-placed Phase 1/2 segment
+      const canUseTrack = g.wires.every((entry) => {
+        const candPts = simplifyOrthogonalPoints([
+          [entry.rx1, entry.ry1],
+          [trunkX, entry.ry1],
+          [trunkX, entry.ry2],
+          [entry.rx2, entry.ry2],
+        ]);
+        return (
           isSegmentClear(entry.rx1, entry.ry1, trunkX, entry.ry1, clearObs) &&
           isSegmentClear(trunkX, entry.ry1, trunkX, entry.ry2, baseRects) &&
           isSegmentClear(trunkX, entry.ry2, entry.rx2, entry.ry2, clearObs) &&
           !registry.hasOtherNetOverlap(entry.rx1, entry.ry1, trunkX, entry.ry1, g.netKey) &&
           !registry.hasOtherNetOverlap(trunkX, entry.ry1, trunkX, entry.ry2, g.netKey) &&
-          !registry.hasOtherNetOverlap(trunkX, entry.ry2, entry.rx2, entry.ry2, g.netKey)
-      );
+          !registry.hasOtherNetOverlap(trunkX, entry.ry2, entry.rx2, entry.ry2, g.netKey) &&
+          !registry.hasOtherNetCornerCollision(candPts, g.netKey)
+        );
+      });
 
       if (!canUseTrack) {
-        // Fallback: try shifting trunkX to a free lane inside [usableLeft, usableRight]
+        // Fallback: try shifting trunkX to a free exact 20px grid line STRICTLY inside the escape bounds
         const altX = findFreeVerticalX(
           trunkX,
           g.minY,
@@ -1215,20 +1450,28 @@ export function routeSchematicWires(
           g.netKey,
           registry,
           baseRects,
-          Math.max(bucket.left + 4, usableLeft - 2),
-          Math.min(bucket.right - 4, usableRight + 2)
+          usableLeft,
+          usableRight
         );
         const altOk =
           altX !== null &&
-          g.wires.every(
-            (entry) =>
+          g.wires.every((entry) => {
+            const candPts = simplifyOrthogonalPoints([
+              [entry.rx1, entry.ry1],
+              [altX, entry.ry1],
+              [altX, entry.ry2],
+              [entry.rx2, entry.ry2],
+            ]);
+            return (
               isSegmentClear(entry.rx1, entry.ry1, altX, entry.ry1, clearObs) &&
               isSegmentClear(altX, entry.ry1, altX, entry.ry2, baseRects) &&
               isSegmentClear(altX, entry.ry2, entry.rx2, entry.ry2, clearObs) &&
               !registry.hasOtherNetOverlap(entry.rx1, entry.ry1, altX, entry.ry1, g.netKey) &&
               !registry.hasOtherNetOverlap(altX, entry.ry1, altX, entry.ry2, g.netKey) &&
-              !registry.hasOtherNetOverlap(altX, entry.ry2, entry.rx2, entry.ry2, g.netKey)
-          );
+              !registry.hasOtherNetOverlap(altX, entry.ry2, entry.rx2, entry.ry2, g.netKey) &&
+              !registry.hasOtherNetCornerCollision(candPts, g.netKey)
+            );
+          });
         if (!altOk || altX === null) {
           for (const entry of g.wires) {
             const match = bucket.items.find((it) => it.wire.id === entry.wire.id);
@@ -1304,26 +1547,25 @@ export function routeSchematicWires(
     const srcRect = baseRectById.get(nw.wire.sourceNodeId);
     const tgtRect = baseRectById.get(nw.wire.targetNodeId);
 
-    // Try strict no-overlap routing with generous clearance first, relaxing pad if blocks are tight
-    for (const pad of [NODE_CLEARANCE, 8, 4, 2]) {
-      const obstacles = buildPaddedRects(baseRects, pad);
-      const escape = Math.max(pad, MIN_PORT_ESCAPE);
-
-      // Push sx strictly OUTSIDE the padded source box so A* NEVER filters out source/target blocks!
+    // Always enforce mandatory 1-grid (20px) straight horizontal escape from BOTH source & target pin tips!
+    for (const pad of [NODE_CLEARANCE, 0]) {
+      const obstacles = pad > 0 ? buildPaddedRects(baseRects, pad) : baseRects;
       const sx = srcRect
-        ? Math.max(nw.rx1 + escape, srcRect.x2 + pad + 1)
-        : nw.rx1 + escape;
+        ? snapCeil(Math.max(nw.rx1 + MIN_PORT_ESCAPE, srcRect.x2 + Math.max(pad, SCHEMATIC_PORT_STUB_LEN + MIN_PORT_ESCAPE)))
+        : snapCeil(nw.rx1 + MIN_PORT_ESCAPE);
       const tx = tgtRect
-        ? Math.min(nw.rx2 - escape, tgtRect.x1 - pad - 1)
-        : nw.rx2 - escape;
+        ? snapFloor(Math.min(nw.rx2 - MIN_PORT_ESCAPE, tgtRect.x1 - Math.max(pad, SCHEMATIC_PORT_STUB_LEN + MIN_PORT_ESCAPE)))
+        : snapFloor(nw.rx2 - MIN_PORT_ESCAPE);
 
-      // Verify horizontal exit/entry stubs don't pierce ANY real block or overlap another net
+      // Verify horizontal exit/entry stubs don't pierce ANY real block, overlap another net, or hit another net's bend
       const startClear =
         isSegmentClear(nw.rx1, nw.ry1, sx, nw.ry1, baseRects) &&
-        !registry.hasOtherNetOverlap(nw.rx1, nw.ry1, sx, nw.ry1, nw.wire.netKey);
+        !registry.hasOtherNetOverlap(nw.rx1, nw.ry1, sx, nw.ry1, nw.wire.netKey) &&
+        !registry.hasOtherNetBendOnSegment(nw.rx1, nw.ry1, sx, nw.ry1, nw.wire.netKey);
       const endClear =
         isSegmentClear(tx, nw.ry2, nw.rx2, nw.ry2, baseRects) &&
-        !registry.hasOtherNetOverlap(tx, nw.ry2, nw.rx2, nw.ry2, nw.wire.netKey);
+        !registry.hasOtherNetOverlap(tx, nw.ry2, nw.rx2, nw.ry2, nw.wire.netKey) &&
+        !registry.hasOtherNetBendOnSegment(tx, nw.ry2, nw.rx2, nw.ry2, nw.wire.netKey);
 
       if (!startClear || !endClear) continue;
 
@@ -1350,8 +1592,11 @@ export function routeSchematicWires(
         nw.index
       );
       if (candidate && candidate.length > 0) {
-        routedPts = [[nw.rx1, nw.ry1], ...candidate, [nw.rx2, nw.ry2]];
-        break;
+        const candPts = simplifyOrthogonalPoints([[nw.rx1, nw.ry1], ...candidate, [nw.rx2, nw.ry2]]);
+        if (!registry.hasOtherNetCornerCollision(candPts, nw.wire.netKey)) {
+          routedPts = candPts;
+          break;
+        }
       }
     }
 
@@ -1382,3 +1627,254 @@ export function routeSchematicWires(
   const junctions = computeTrueJunctions(orderedWires);
   return { wires: orderedWires, junctions };
 }
+
+export interface SpacingNodeRect {
+  id: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  label?: string;
+}
+
+export interface SpacingWireRef {
+  sourceNodeId: string;
+  sourcePortId: string;
+  targetNodeId: string;
+  targetPortId: string;
+}
+
+export interface CorridorSpacingViolation {
+  otherId: string;
+  otherLabel: string;
+  side: 'left' | 'right';
+  requiredGap: number;
+  actualGap: number;
+  netCount: number;
+  clampedX: number;
+  gapX1: number;
+  gapX2: number;
+  y1: number;
+  y2: number;
+}
+
+export interface DragConstraintResult {
+  x: number;
+  y: number;
+  blocked: boolean;
+  violation: CorridorSpacingViolation | null;
+}
+
+/**
+ * Computes the minimum horizontal edge-to-edge gap (px) required between two facing
+ * blocks so that every distinct net in the corridor keeps:
+ *  - 20px pin stub on both sides
+ *  - Mandatory 20px straight horizontal escape outside both pin tips
+ *  - 20px spacing between distinct vertical trunk tracks
+ */
+export function computeMinCorridorGap(netCount: number): number {
+  if (netCount <= 0) {
+    // Keep opposing pin glyphs separated by at least 1 grid square (20 stub + 20 gap + 20 stub)
+    return SCHEMATIC_PORT_STUB_LEN * 2 + SCHEMATIC_GRID_SIZE;
+  }
+  return (
+    SCHEMATIC_PORT_STUB_LEN * 2 +
+    MIN_PORT_ESCAPE * 2 +
+    Math.max(0, netCount - 1) * SCHEMATIC_GRID_SIZE
+  );
+}
+
+/**
+ * Counts distinct electrical nets that must route through the horizontal corridor
+ * facing between leftRect and rightRect.
+ */
+export function countCorridorNets(
+  leftRect: SpacingNodeRect,
+  rightRect: SpacingNodeRect,
+  allRectsById: Map<string, SpacingNodeRect>,
+  wires: SpacingWireRef[]
+): number {
+  const nets = new Set<string>();
+  for (let i = 0; i < wires.length; i++) {
+    const w = wires[i];
+    if (w.sourceNodeId === w.targetNodeId) continue;
+    const netKey = `${w.sourceNodeId}:${w.sourcePortId}`;
+
+    // Direct connection between the two facing blocks (forward or feedback)
+    if (
+      (w.sourceNodeId === leftRect.id && w.targetNodeId === rightRect.id) ||
+      (w.sourceNodeId === rightRect.id && w.targetNodeId === leftRect.id)
+    ) {
+      nets.add(netKey);
+      continue;
+    }
+
+    // Outgoing net from left block heading rightward through the corridor
+    if (w.sourceNodeId === leftRect.id) {
+      const tgt = allRectsById.get(w.targetNodeId);
+      if (tgt && (tgt.x1 + tgt.x2) / 2 > leftRect.x2) {
+        nets.add(netKey);
+      }
+      continue;
+    }
+
+    // Incoming net arriving at right block's left-side input pins through the corridor
+    // (includes both left-to-right wires AND feedback/bottom-lane nets wrapping around to the left!)
+    if (w.targetNodeId === rightRect.id) {
+      nets.add(netKey);
+    }
+  }
+  return nets.size;
+}
+
+/**
+ * Prevents dragging a block so close to another block that wires between them would be
+ * forced to fold vertically directly on a pin circle. Allows pulling already-cramped blocks
+ * apart freely while rejecting any move that compresses a corridor below its minimum gap.
+ */
+export function constrainDraggedNodePosition(
+  draggedId: string,
+  candidateX: number,
+  candidateY: number,
+  prevX: number,
+  prevY: number,
+  width: number,
+  height: number,
+  otherNodes: SpacingNodeRect[],
+  wires: SpacingWireRef[]
+): DragConstraintResult {
+  let x = Math.max(0, candidateX);
+  let y = Math.max(0, candidateY);
+  let blocked = false;
+  let violation: CorridorSpacingViolation | null = null;
+
+  const rectById = new Map<string, SpacingNodeRect>();
+  for (let i = 0; i < otherNodes.length; i++) {
+    rectById.set(otherNodes[i].id, otherNodes[i]);
+  }
+  const draggedRect: SpacingNodeRect = { id: draggedId, x1: x, y1: y, x2: x + width, y2: y + height };
+  rectById.set(draggedId, draggedRect);
+
+  const prevCenterX = prevX + width / 2;
+
+  const evaluateViolation = (
+    tx: number,
+    ty: number,
+    other: SpacingNodeRect
+  ): { violation: CorridorSpacingViolation; prevGap: number; prevOverlapsY: boolean } | null => {
+    const overlapsY =
+      ty < other.y2 + SCHEMATIC_GRID_SIZE && ty + height > other.y1 - SCHEMATIC_GRID_SIZE;
+    if (!overlapsY) return null;
+
+    const prevOverlapsY =
+      prevY < other.y2 + SCHEMATIC_GRID_SIZE && prevY + height > other.y1 - SCHEMATIC_GRID_SIZE;
+
+    const otherCenterX = (other.x1 + other.x2) / 2;
+    const draggedOnRight = prevCenterX >= otherCenterX;
+
+    draggedRect.x1 = tx;
+    draggedRect.y1 = ty;
+    draggedRect.x2 = tx + width;
+    draggedRect.y2 = ty + height;
+
+    const leftRect = draggedOnRight ? other : draggedRect;
+    const rightRect = draggedOnRight ? draggedRect : other;
+    const netCount = countCorridorNets(leftRect, rightRect, rectById, wires);
+    const requiredGap = computeMinCorridorGap(netCount);
+
+    const actualGap = draggedOnRight ? tx - other.x2 : other.x1 - (tx + width);
+    const prevGap = draggedOnRight ? prevX - other.x2 : other.x1 - (prevX + width);
+
+    if (actualGap >= requiredGap) return null;
+    // If blocks started out already cramped, permit pulling them APART freely
+    if (prevOverlapsY && prevGap < requiredGap && actualGap >= prevGap) return null;
+
+    const clampedX = draggedOnRight
+      ? snapCeil(other.x2 + requiredGap)
+      : Math.max(0, snapFloor(other.x1 - requiredGap - width));
+
+    const ovY1 = Math.max(ty, other.y1);
+    const ovY2 = Math.min(ty + height, other.y2);
+    const y1 = ovY2 > ovY1 ? ovY1 : Math.min(ty, other.y1);
+    const y2 = ovY2 > ovY1 ? ovY2 : Math.max(ty + height, other.y2);
+
+    const gapX1 = draggedOnRight ? other.x2 : clampedX + width;
+    const gapX2 = draggedOnRight ? clampedX : other.x1;
+
+    return {
+      violation: {
+        otherId: other.id,
+        otherLabel: other.label || other.id,
+        side: draggedOnRight ? 'left' : 'right',
+        requiredGap,
+        actualGap,
+        netCount,
+        clampedX,
+        gapX1: Math.min(gapX1, gapX2),
+        gapX2: Math.max(gapX1, gapX2),
+        y1,
+        y2,
+      },
+      prevGap,
+      prevOverlapsY,
+    };
+  };
+
+  let minAllowedX = 0;
+  let maxAllowedX = Infinity;
+
+  for (let i = 0; i < otherNodes.length; i++) {
+    const other = otherNodes[i];
+    const hit = evaluateViolation(x, y, other);
+    if (!hit) continue;
+
+    blocked = true;
+    const v = hit.violation;
+    if (!violation || v.requiredGap - v.actualGap > violation.requiredGap - violation.actualGap) {
+      violation = v;
+    }
+
+    if (!hit.prevOverlapsY) {
+      // Dragged vertically into a corridor that's already too narrow: hold Y instead of teleporting X
+      y = prevY;
+      continue;
+    }
+
+    // Horizontal compression: clamp strictly to the nearest valid grid barrier
+    if (hit.prevGap < v.requiredGap) {
+      // Already cramped before move: only prevent moving even closer
+      const holdX = v.side === 'left' ? Math.max(minAllowedX, prevX) : Math.min(maxAllowedX, prevX);
+      if (v.side === 'left') minAllowedX = Math.max(minAllowedX, prevX);
+      else maxAllowedX = Math.min(maxAllowedX, prevX);
+      x = holdX;
+    } else if (v.side === 'left') {
+      minAllowedX = Math.max(minAllowedX, v.clampedX);
+      x = Math.max(x, v.clampedX);
+    } else {
+      maxAllowedX = Math.min(maxAllowedX, v.clampedX);
+      x = Math.min(x, v.clampedX);
+    }
+  }
+
+  // If squeezed between two blocks simultaneously (impossible interval), revert to last legal position
+  if (minAllowedX > maxAllowedX) {
+    x = prevX;
+    y = prevY;
+  }
+
+  // Re-verify clamped (x, y) creates zero secondary violations against any other neighbor
+  for (let i = 0; i < otherNodes.length; i++) {
+    const other = otherNodes[i];
+    const hit = evaluateViolation(x, y, other);
+    if (hit) {
+      x = prevX;
+      y = prevY;
+      blocked = true;
+      if (!violation) violation = hit.violation;
+      break;
+    }
+  }
+
+  return { x, y, blocked, violation };
+}
+

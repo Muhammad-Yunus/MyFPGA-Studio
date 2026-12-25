@@ -49,9 +49,20 @@ import { computeCompactTidyLayout } from '../utils/canvasLayout';
 import { getExpandedSubPorts, parsePortSliceId, resolvePortWithSlice } from '../utils/portSlice';
 import { parseVerilogModule } from '../utils/verilogParser';
 import {
+  CorridorSpacingViolation,
   NodeRect,
+  SCHEMATIC_BODY_PAD_BOTTOM,
+  SCHEMATIC_BODY_PAD_TOP,
+  SCHEMATIC_GRID_SIZE,
+  SCHEMATIC_HEADER_HEIGHT,
+  SCHEMATIC_NODE_WIDTH,
+  SCHEMATIC_PORT_ROW_HEIGHT,
+  SCHEMATIC_PORT_STUB_LEN,
+  SpacingNodeRect,
   buildSimpleOrthogonalPreview,
+  constrainDraggedNodePosition,
   routeSchematicWires,
+  snapToSchematicGrid,
 } from '../utils/wireRouter';
 import { HardwareSymbol } from '../components/HardwareSymbol';
 import { VerilogCodeEditor } from '../components/VerilogCodeEditor';
@@ -69,10 +80,10 @@ interface CanvasWorkspaceViewProps {
   onRunStage?: (stage: PipelineStageId) => void;
 }
 
-const NODE_WIDTH = 296;
-const HEADER_HEIGHT = 44;
-const PORT_ROW_HEIGHT = 24;
-const BODY_PADDING_Y = 12;
+const NODE_WIDTH = SCHEMATIC_NODE_WIDTH;
+const HEADER_HEIGHT = SCHEMATIC_HEADER_HEIGHT;
+const PORT_ROW_HEIGHT = SCHEMATIC_PORT_ROW_HEIGHT;
+const BODY_PADDING_Y = SCHEMATIC_BODY_PAD_TOP;
 
 const THEME_BLOCK_COLORS: Record<
   BlockColorTheme,
@@ -122,8 +133,8 @@ function getNodeEffectivePorts(node: CanvasNode, def: IpBlockDefinition | undefi
   return def.ports;
 }
 
-const PORT_STUB_LEN = 10;
-const SUB_PORT_ROW_HEIGHT = 20;
+const PORT_STUB_LEN = SCHEMATIC_PORT_STUB_LEN;
+const SUB_PORT_ROW_HEIGHT = SCHEMATIC_PORT_ROW_HEIGHT;
 
 interface RenderedPortRow {
   port: IpPort;
@@ -219,11 +230,13 @@ function getNodeHeight(
   def: IpBlockDefinition | undefined,
   expandedKeys?: Set<string>
 ): number {
-  if (!def) return 116;
+  if (!def) return 100;
   const { inputsHeight, outputsHeight } = buildRenderedPortRows(node, def, expandedKeys);
   const bodyPortsH = Math.max(inputsHeight, outputsHeight, PORT_ROW_HEIGHT * 2);
-  // 2px outer border (1px top + 1px bottom) + header + body padding + port rows
-  return 2 + HEADER_HEIGHT + BODY_PADDING_Y * 2 + bodyPortsH;
+  // Outer 1px top border is included inside HEADER_HEIGHT (1 + 39 = 40),
+  // outer 1px bottom border is included inside BODY_PAD_BOTTOM (9 + 1 = 10),
+  // yielding an exact multiple of 20px.
+  return HEADER_HEIGHT + BODY_PADDING_Y + SCHEMATIC_BODY_PAD_BOTTOM + bodyPortsH;
 }
 
 function getPortPosition(
@@ -232,12 +245,12 @@ function getPortPosition(
   portId: string,
   expandedKeys?: Set<string>
 ): { x: number; y: number; direction: 'input' | 'output' } {
-  if (!def) return { x: node.x - PORT_STUB_LEN, y: node.y + 56, direction: 'input' };
+  if (!def) return { x: node.x - PORT_STUB_LEN, y: node.y + 60, direction: 'input' };
   const { inputs, outputs } = buildRenderedPortRows(node, def, expandedKeys);
 
-  // Outer div has 1px border (box-border), header has exact HEADER_HEIGHT,
-  // body starts at node.y + 1 + HEADER_HEIGHT, ports start at +BODY_PADDING_Y.
-  const basePortY = node.y + 1 + HEADER_HEIGHT + BODY_PADDING_Y;
+  // Outer div uses box-border with 1px top border + (HEADER_HEIGHT - 1)px header = exact HEADER_HEIGHT (40px).
+  // Body paddingTop = BODY_PADDING_Y (10px), row height = 20px => row i center is exact node.y + 60 + i * 20.
+  const basePortY = node.y + HEADER_HEIGHT + BODY_PADDING_Y;
   const slice = parsePortSliceId(portId);
 
   const inRow =
@@ -262,7 +275,7 @@ function getPortPosition(
     };
   }
 
-  return { x: node.x + NODE_WIDTH / 2, y: basePortY + 20, direction: 'output' };
+  return { x: node.x + NODE_WIDTH / 2, y: basePortY + 10, direction: 'output' };
 }
 
 export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
@@ -389,6 +402,8 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
   const [dragNodePos, setDragNodePos] = useState<{ nodeId: string; x: number; y: number } | null>(null);
   const dragNodePosRef = useRef<{ nodeId: string; x: number; y: number } | null>(null);
+  const [spacingViolation, setSpacingViolation] = useState<CorridorSpacingViolation | null>(null);
+  const spacingClearTimerRef = useRef<number | null>(null);
 
   // Active wire drawing
   const [pendingWire, setPendingWire] = useState<{
@@ -581,11 +596,64 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   const latestMouseRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const windowDragCleanupRef = useRef<(() => void) | null>(null);
 
+  const dragContextRef = useRef<{
+    nodes: CanvasNode[];
+    wires: CanvasWire[];
+    customIpBlocks: IpBlockDefinition[];
+    expandedPortKeys: Set<string>;
+  }>({
+    nodes: project.nodes,
+    wires: project.wires,
+    customIpBlocks,
+    expandedPortKeys: effectiveExpandedPortKeys,
+  });
+  dragContextRef.current = {
+    nodes: project.nodes,
+    wires: project.wires,
+    customIpBlocks,
+    expandedPortKeys: effectiveExpandedPortKeys,
+  };
+
   useEffect(() => {
     return () => {
       if (dragRafRef.current !== null) window.cancelAnimationFrame(dragRafRef.current);
+      if (spacingClearTimerRef.current !== null) window.clearTimeout(spacingClearTimerRef.current);
       windowDragCleanupRef.current?.();
     };
+  }, []);
+
+  const buildSpacingNeighbors = useCallback((excludeNodeId: string): {
+    draggedH: number;
+    others: SpacingNodeRect[];
+  } => {
+    const ctx = dragContextRef.current;
+    let draggedH = 160;
+    const others: SpacingNodeRect[] = [];
+    for (const n of ctx.nodes) {
+      const def = getIpBlock(n.blockId, ctx.customIpBlocks);
+      const h = getNodeHeight(n, def, ctx.expandedPortKeys);
+      if (n.id === excludeNodeId) {
+        draggedH = h;
+      } else {
+        others.push({
+          id: n.id,
+          x1: n.x,
+          y1: n.y,
+          x2: n.x + NODE_WIDTH,
+          y2: n.y + h,
+          label: n.instanceName || n.titleOverride || def?.title || n.id,
+        });
+      }
+    }
+    return { draggedH, others };
+  }, []);
+
+  const showTransientViolation = useCallback((v: CorridorSpacingViolation | null) => {
+    if (spacingClearTimerRef.current !== null) {
+      window.clearTimeout(spacingClearTimerRef.current);
+      spacingClearTimerRef.current = null;
+    }
+    setSpacingViolation(v);
   }, []);
 
   const flushDragFrame = useCallback(() => {
@@ -603,16 +671,38 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       const curZoom = zoomPanRef.current.zoom || 1;
       const dx = (pt.clientX - ds.startMouseX) / curZoom;
       const dy = (pt.clientY - ds.startMouseY) / curZoom;
-      const nextX = Math.max(0, Math.round(ds.startX + dx));
-      const nextY = Math.max(0, Math.round(ds.startY + dy));
+      const rawX = Math.max(0, Math.round(ds.startX + dx));
+      const rawY = Math.max(0, Math.round(ds.startY + dy));
       const cur = dragNodePosRef.current;
-      if (!cur || cur.nodeId !== ds.nodeId || cur.x !== nextX || cur.y !== nextY) {
-        const nextPos = { nodeId: ds.nodeId, x: nextX, y: nextY };
+      const prevX = cur && cur.nodeId === ds.nodeId ? cur.x : ds.startX;
+      const prevY = cur && cur.nodeId === ds.nodeId ? cur.y : ds.startY;
+
+      const { draggedH, others } = buildSpacingNeighbors(ds.nodeId);
+      const checked = constrainDraggedNodePosition(
+        ds.nodeId,
+        rawX,
+        rawY,
+        prevX,
+        prevY,
+        NODE_WIDTH,
+        draggedH,
+        others,
+        dragContextRef.current.wires
+      );
+
+      if (checked.blocked && checked.violation) {
+        showTransientViolation(checked.violation);
+      } else {
+        showTransientViolation(null);
+      }
+
+      if (!cur || cur.nodeId !== ds.nodeId || cur.x !== checked.x || cur.y !== checked.y) {
+        const nextPos = { nodeId: ds.nodeId, x: checked.x, y: checked.y };
         dragNodePosRef.current = nextPos;
         setDragNodePos(nextPos);
       }
     }
-  }, []);
+  }, [buildSpacingNeighbors, showTransientViolation]);
 
   const endActiveDrag = useCallback(() => {
     if (dragRafRef.current !== null) {
@@ -628,8 +718,22 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       dragNodePosRef.current = null;
       setDragNodePos(null);
       if (finalPos) {
-        const snappedX = Math.max(0, Math.round(finalPos.x / 20) * 20);
-        const snappedY = Math.max(0, Math.round(finalPos.y / 20) * 20);
+        const rawSnapX = Math.max(0, snapToSchematicGrid(finalPos.x, SCHEMATIC_GRID_SIZE));
+        const rawSnapY = Math.max(0, snapToSchematicGrid(finalPos.y, SCHEMATIC_GRID_SIZE));
+        const { draggedH, others } = buildSpacingNeighbors(ds.nodeId);
+        const checked = constrainDraggedNodePosition(
+          ds.nodeId,
+          rawSnapX,
+          rawSnapY,
+          ds.startX,
+          ds.startY,
+          NODE_WIDTH,
+          draggedH,
+          others,
+          dragContextRef.current.wires
+        );
+        const snappedX = Math.max(0, snapToSchematicGrid(checked.x, SCHEMATIC_GRID_SIZE));
+        const snappedY = Math.max(0, snapToSchematicGrid(checked.y, SCHEMATIC_GRID_SIZE));
         if (snappedX !== ds.startX || snappedY !== ds.startY) {
           pushHistorySnapshot();
           onUpdateProject((p) => ({
@@ -640,9 +744,14 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
           }));
         }
       }
+      if (spacingClearTimerRef.current !== null) window.clearTimeout(spacingClearTimerRef.current);
+      spacingClearTimerRef.current = window.setTimeout(() => {
+        setSpacingViolation(null);
+        spacingClearTimerRef.current = null;
+      }, 2200);
     }
     dragStateRef.current.mode = null;
-  }, [onUpdateProject, pushHistorySnapshot]);
+  }, [buildSpacingNeighbors, onUpdateProject, pushHistorySnapshot]);
 
   const beginWindowDragTracking = useCallback(() => {
     windowDragCleanupRef.current?.();
@@ -838,8 +947,8 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       id: `node_${Date.now()}`,
       blockId: block.id,
       instanceName: `${block.id}_${count}`,
-      x: Math.round(x / 20) * 20,
-      y: Math.round(y / 20) * 20,
+      x: Math.max(0, snapToSchematicGrid(x, SCHEMATIC_GRID_SIZE)),
+      y: Math.max(0, snapToSchematicGrid(y, SCHEMATIC_GRID_SIZE)),
       parameterValues: paramDefaults,
     };
     onUpdateProject(
@@ -957,7 +1066,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
         effectiveExpandedPortKeys
       );
       const bodyPortsH = Math.max(inputsHeight, outputsHeight, PORT_ROW_HEIGHT * 2);
-      const height = def ? 2 + HEADER_HEIGHT + BODY_PADDING_Y * 2 + bodyPortsH : 116;
+      const height = def ? HEADER_HEIGHT + BODY_PADDING_Y + SCHEMATIC_BODY_PAD_BOTTOM + bodyPortsH : 100;
       const portOffsetMap = new Map<string, { side: 'input' | 'output'; centerYOffset: number }>();
       for (const r of inputs) {
         portOffsetMap.set(r.port.id, { side: 'input', centerYOffset: r.centerYOffset });
@@ -982,7 +1091,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     const baseRects: NodeRect[] = [];
     for (const n of displayNodes) {
       nodeById.set(n.id, n);
-      const h = nodeLayoutMap.get(n.id)?.height ?? 116;
+      const h = nodeLayoutMap.get(n.id)?.height ?? 100;
       baseRects.push({
         id: n.id,
         x1: Math.round(n.x),
@@ -994,7 +1103,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
     const resolveCachedPortPos = (node: CanvasNode, portId: string) => {
       const layout = nodeLayoutMap.get(node.id);
-      const basePortY = node.y + 1 + HEADER_HEIGHT + BODY_PADDING_Y;
+      const basePortY = node.y + HEADER_HEIGHT + BODY_PADDING_Y;
       if (layout) {
         const direct = layout.portOffsetMap.get(portId);
         if (direct) {
@@ -1080,6 +1189,26 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
   const routedWires = routingResult.wires;
 
+  const selectedNetKey = useMemo(() => {
+    if (!selectedWireId) return null;
+    return routedWires.find((rw) => rw.wire.id === selectedWireId)?.netKey ?? null;
+  }, [selectedWireId, routedWires]);
+
+  const orderedRoutedWires = useMemo(() => {
+    const inactive: Array<{ item: (typeof routedWires)[number]; isActive: boolean }> = [];
+    const active: Array<{ item: (typeof routedWires)[number]; isActive: boolean }> = [];
+    for (const item of routedWires) {
+      const isActive =
+        (selectedNetKey !== null && item.netKey === selectedNetKey) ||
+        selectedWireId === item.wire.id ||
+        selectedNodeId === item.wire.sourceNodeId ||
+        selectedNodeId === item.wire.targetNodeId;
+      if (isActive) active.push({ item, isActive: true });
+      else inactive.push({ item, isActive: false });
+    }
+    return [...inactive, ...active];
+  }, [routedWires, selectedNetKey, selectedWireId, selectedNodeId]);
+
   const branchJunctions = useMemo(() => {
     const byNet = new Map<string, typeof routedWires>();
     for (const rw of routedWires) {
@@ -1092,12 +1221,14 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     const out: Array<{ x: number; y: number; color: string }> = [];
     for (const j of routingResult.rawJunctions) {
       const group = byNet.get(j.netKey) || [];
-      const anyActive = group.some(
-        (rw) =>
-          selectedWireId === rw.wire.id ||
-          selectedNodeId === rw.wire.sourceNodeId ||
-          selectedNodeId === rw.wire.targetNodeId
-      );
+      const anyActive =
+        (selectedNetKey !== null && j.netKey === selectedNetKey) ||
+        group.some(
+          (rw) =>
+            selectedWireId === rw.wire.id ||
+            selectedNodeId === rw.wire.sourceNodeId ||
+            selectedNodeId === rw.wire.targetNodeId
+        );
       const isBusGroup = group.some((rw) => rw.isBus);
       const color = anyActive ? '#ff7f0e' : isBusGroup ? '#3b5998' : '#1e293b';
       const key = `${j.x}:${j.y}`;
@@ -1107,7 +1238,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       }
     }
     return out;
-  }, [routingResult.rawJunctions, routedWires, selectedWireId, selectedNodeId]);
+  }, [routingResult.rawJunctions, routedWires, selectedNetKey, selectedWireId, selectedNodeId]);
 
   return (
     <div className="h-full flex flex-col bg-white overflow-hidden">
@@ -1298,6 +1429,20 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
             tool === 'pan' ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
           }`}
         >
+          {/* Floating Minimum Corridor Spacing Rejection Warning (zero layout shift while dragging) */}
+          {spacingViolation && (
+            <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 rounded-md border border-amber-400 bg-amber-50/95 px-3 py-1.5 text-[11.5px] font-medium text-amber-900 shadow-md backdrop-blur-sm">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <span>
+                Jarak minimum tercapai dengan <strong>{spacingViolation.otherLabel}</strong>:{' '}
+                minimal <strong>{spacingViolation.requiredGap}px</strong>{' '}
+                {spacingViolation.netCount > 0
+                  ? `untuk ${spacingViolation.netCount} net agar wire tidak melipat di pin.`
+                  : 'agar pin antar blok tidak bertabrakan.'}
+              </span>
+            </div>
+          )}
+
           {/* Transformed World (transparent over full-bleed infinite grid) */}
           <div
             data-canvas-bg="true"
@@ -1308,11 +1453,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
           >
             {/* SVG Vivado-Style Orthogonal Wire Layer */}
             <svg className="absolute top-0 left-0 w-[3000px] h-[2000px] pointer-events-none overflow-visible">
-              {routedWires.map(({ wire, d, isBus }) => {
-                const isActive =
-                  selectedWireId === wire.id ||
-                  selectedNodeId === wire.sourceNodeId ||
-                  selectedNodeId === wire.targetNodeId;
+              {orderedRoutedWires.map(({ item: { wire, d, isBus }, isActive }) => {
                 const wireColor = isActive ? '#ff7f0e' : isBus ? '#3b5998' : '#1e293b';
                 const wireWidth = isActive ? 3.5 : isBus ? 2.5 : 1.5;
                 return (
@@ -1369,6 +1510,51 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                   strokeDasharray="6 4"
                 />
               )}
+
+              {/* Minimum corridor spacing barrier indicator during blocked drag */}
+              {spacingViolation && spacingViolation.gapX2 > spacingViolation.gapX1 && (
+                <g className="pointer-events-none">
+                  <rect
+                    x={spacingViolation.gapX1}
+                    y={spacingViolation.y1 - 8}
+                    width={spacingViolation.gapX2 - spacingViolation.gapX1}
+                    height={Math.max(48, spacingViolation.y2 - spacingViolation.y1 + 16)}
+                    fill="rgba(245, 158, 11, 0.14)"
+                    stroke="#d97706"
+                    strokeWidth={1.5}
+                    strokeDasharray="5 3"
+                  />
+                  <line
+                    x1={spacingViolation.side === 'left' ? spacingViolation.gapX2 : spacingViolation.gapX1}
+                    y1={spacingViolation.y1 - 14}
+                    x2={spacingViolation.side === 'left' ? spacingViolation.gapX2 : spacingViolation.gapX1}
+                    y2={spacingViolation.y2 + 14}
+                    stroke="#dc2626"
+                    strokeWidth={2}
+                  />
+                  <rect
+                    x={(spacingViolation.gapX1 + spacingViolation.gapX2) / 2 - 48}
+                    y={spacingViolation.y1 - 30}
+                    width={96}
+                    height={20}
+                    rx={4}
+                    fill="#fef3c7"
+                    stroke="#d97706"
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={(spacingViolation.gapX1 + spacingViolation.gapX2) / 2}
+                    y={spacingViolation.y1 - 17}
+                    textAnchor="middle"
+                    fontSize={10}
+                    fontWeight={700}
+                    fill="#92400e"
+                    style={{ fontFamily: 'monospace' }}
+                  >
+                    {`MIN ${spacingViolation.requiredGap}px (${spacingViolation.netCount} net)`}
+                  </text>
+                </g>
+              )}
             </svg>
 
             {/* Schematic IP Nodes */}
@@ -1404,15 +1590,15 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                     isSelected ? 'ring-2 ring-[#00979D] shadow-lg z-20' : 'z-10'
                   }`}
                 >
-                  {/* Node Header (exact HEADER_HEIGHT box-border) */}
+                  {/* Node Header (1px outer top border + 39px inner = exact 40px HEADER_HEIGHT) */}
                   <div
                     className="box-border px-3 flex flex-col justify-center border-b border-black/15"
-                    style={{ height: HEADER_HEIGHT }}
+                    style={{ height: HEADER_HEIGHT - 1 }}
                   >
-                    <div className="text-[12.5px] font-bold leading-tight truncate">
+                    <div className="text-[12px] font-bold leading-tight truncate">
                       {node.titleOverride || def.title}
                     </div>
-                    <div className="flex items-center justify-between gap-2 text-[10px] opacity-80 leading-tight mt-0.5">
+                    <div className="flex items-center justify-between gap-2 text-[9.5px] opacity-80 leading-tight mt-0.5">
                       <span className="font-mono truncate">{node.instanceName}</span>
                       {def.outputOnlyBuffer && (
                         <span className="shrink-0 font-medium">
@@ -1422,16 +1608,16 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Node Ports (strictly top-aligned with BODY_PADDING_Y) + Centered Hardware SVG Symbol */}
+                  {/* Node Ports (strictly grid-aligned: row 0 center = node.y + 60, step = 20px) + Centered Hardware SVG Symbol */}
                   <div
-                    className="relative flex items-start justify-between"
+                    className="box-border relative flex items-start justify-between"
                     style={{
                       paddingTop: BODY_PADDING_Y,
-                      paddingBottom: BODY_PADDING_Y,
-                      minHeight: nodeH - HEADER_HEIGHT - 2,
+                      paddingBottom: SCHEMATIC_BODY_PAD_BOTTOM - 1,
+                      minHeight: nodeH - HEADER_HEIGHT,
                     }}
                   >
-                    {/* Left Input Ports (Vivado Hollow Circle / Expandable Blue [+] Bus) */}
+                    {/* Left Input Ports (pin tip dead-centered on exact x = node.x - 20 grid line) */}
                     <div className="flex flex-col flex-1 min-w-0">
                       {inputs.map((row) => {
                         const { port, isSubPort, isExpandable, isExpanded, displayLabel, rowHeight } = row;
@@ -1453,188 +1639,158 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                               type="button"
                               onMouseDown={(e) => e.stopPropagation()}
                               onDoubleClick={(e) => e.stopPropagation()}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (isExpandable && !pendingWire) {
-                                    toggleExpandPort(node.id, 'in', port.id);
-                                  } else {
-                                    handlePortClick(e, node, port.id, 'input', port.direction);
-                                  }
-                                }}
-                                title={
-                                  isExpandable
-                                    ? `${isExpanded ? 'Collapse' : 'Expand'} ${port.name} (${port.width}-bit bus) · Click label to wire full bus`
-                                    : `Input: ${port.name} (${port.width}-bit ${port.type})`
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (isExpandable && !pendingWire) {
+                                  toggleExpandPort(node.id, 'in', port.id);
+                                } else {
+                                  handlePortClick(e, node, port.id, 'input', port.direction);
                                 }
-                                className="absolute -left-[15px] top-1/2 -translate-y-1/2 w-[15px] h-[16px] flex items-center justify-end cursor-pointer group/pin"
-                              >
-                                {isExpandable ? (
-                                  <>
-                                    <span
-                                      className="w-[10px] h-[10px] rounded-[1px] border-[1.4px] bg-white flex items-center justify-center transition-transform group-hover/pin:scale-115"
-                                      style={{ borderColor: pinColor }}
-                                    >
-                                      <svg viewBox="0 0 8 8" className="w-[7px] h-[7px]" fill="none">
-                                        {isExpanded ? (
-                                          <path d="M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
-                                        ) : (
-                                          <path d="M4 1.5V6.5M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
-                                        )}
-                                      </svg>
-                                    </span>
-                                    <span
-                                      className="w-[4px] h-[2px] shrink-0"
-                                      style={{ backgroundColor: pinColor }}
-                                    />
-                                  </>
-                                ) : isBusPin ? (
-                                  <>
-                                    <span
-                                      className="w-[8px] h-[8px] rounded-[1px] border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
-                                      style={{ borderColor: pinColor }}
-                                    />
-                                    <span
-                                      className="w-[5px] h-[2px] shrink-0"
-                                      style={{ backgroundColor: pinColor }}
-                                    />
-                                  </>
-                                ) : (
-                                  <>
-                                    <span
-                                      className="w-[7px] h-[7px] rounded-full border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
-                                      style={{ borderColor: pinColor }}
-                                    />
-                                    <span
-                                      className="w-[6px] h-[1.5px] shrink-0"
-                                      style={{ backgroundColor: pinColor }}
-                                    />
-                                  </>
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.stopPropagation()}
-                                onDoubleClick={(e) => e.stopPropagation()}
-                                onClick={(e) => handlePortClick(e, node, port.id, 'input', port.direction)}
-                                title={`Wire input ${port.name} (${port.width}-bit)`}
-                                className={`text-left font-mono leading-none truncate cursor-crosshair hover:underline ${
-                                  isSubPort ? 'text-[9.5px] opacity-85' : 'text-[10.5px]'
-                                }`}
-                              >
-                                {isSubPort && <span className="opacity-55 mr-0.5">└</span>}
-                                {displayLabel}
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-
-                      {/* Center Symbol (Proportional Emblem) */}
-                      <div className="self-center flex items-center justify-center px-1 pointer-events-none shrink-0">
-                        <div
-                          className="flex items-center justify-center rounded-xl border border-current/15 bg-black/8 p-1.5"
-                        >
-                          <HardwareSymbol
-                            symbolKey={node.symbolKeyOverride || def.symbolKey}
-                            stroke={palette.text}
-                            className={nodeH >= 156 ? 'w-14 h-14' : 'w-11 h-11'}
-                          />
-                        </div>
-                      </div>
-
-                      {/* Right Output Ports (Vivado Hollow Circle / Expandable Blue [+] Bus) */}
-                      <div className="flex flex-col items-end flex-1 min-w-0">
-                        {outputs.map((row) => {
-                          const { port, isSubPort, isExpandable, isExpanded, displayLabel, rowHeight } = row;
-                          const isPendingSource =
-                            pendingWire?.nodeId === node.id && pendingWire?.portId === port.id;
-                          const isBusPin = isBusOrInterfacePort(port);
-                          const pinColor = isPendingSource
-                            ? '#ff7f0e'
-                            : isBusPin
-                            ? '#3b5998'
-                            : '#1e293b';
-                          return (
-                            <div
-                              key={port.id}
-                              style={{ height: rowHeight }}
-                              className={`flex items-center justify-end relative pl-1 w-full ${
-                                isSubPort ? 'pr-4' : 'pr-3'
+                              }}
+                              title={
+                                isExpandable
+                                  ? `${isExpanded ? 'Collapse' : 'Expand'} ${port.name} (${port.width}-bit bus) · Click label to wire full bus`
+                                  : `Input: ${port.name} (${port.width}-bit ${port.type})`
+                              }
+                              className="absolute -left-[21px] top-1/2 -translate-y-1/2 w-[21px] h-[16px] flex items-center cursor-pointer group/pin"
+                            >
+                              <span
+                                className="w-full"
+                                style={{ height: isBusPin ? 2 : 1.5, backgroundColor: pinColor }}
+                              />
+                              {isExpandable ? (
+                                <span
+                                  className="absolute left-0 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[10px] h-[10px] rounded-[1px] border-[1.4px] bg-white flex items-center justify-center transition-transform group-hover/pin:scale-115"
+                                  style={{ borderColor: pinColor }}
+                                >
+                                  <svg viewBox="0 0 8 8" className="w-[7px] h-[7px]" fill="none">
+                                    {isExpanded ? (
+                                      <path d="M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
+                                    ) : (
+                                      <path d="M4 1.5V6.5M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
+                                    )}
+                                  </svg>
+                                </span>
+                              ) : isBusPin ? (
+                                <span
+                                  className="absolute left-0 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[8px] h-[8px] rounded-[1px] border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
+                                  style={{ borderColor: pinColor }}
+                                />
+                              ) : (
+                                <span
+                                  className="absolute left-0 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[7px] h-[7px] rounded-full border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
+                                  style={{ borderColor: pinColor }}
+                                />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                              onClick={(e) => handlePortClick(e, node, port.id, 'input', port.direction)}
+                              title={`Wire input ${port.name} (${port.width}-bit)`}
+                              className={`text-left font-mono leading-none truncate cursor-crosshair hover:underline ${
+                                isSubPort ? 'text-[9px] opacity-85' : 'text-[10px]'
                               }`}
                             >
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.stopPropagation()}
-                                onDoubleClick={(e) => e.stopPropagation()}
-                                onClick={(e) => handlePortClick(e, node, port.id, 'output', port.direction)}
-                                title={`Wire ${port.direction} ${port.name} (${port.width}-bit)`}
-                                className={`text-right font-mono leading-none truncate cursor-crosshair hover:underline ${
-                                  isSubPort ? 'text-[9.5px] opacity-85' : 'text-[10.5px]'
-                                }`}
-                              >
-                                {displayLabel}
-                                {isSubPort && <span className="opacity-55 ml-0.5">┘</span>}
-                              </button>
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.stopPropagation()}
-                                onDoubleClick={(e) => e.stopPropagation()}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (isExpandable && !pendingWire) {
-                                    toggleExpandPort(node.id, 'out', port.id);
-                                  } else {
-                                    handlePortClick(e, node, port.id, 'output', port.direction);
-                                  }
-                                }}
+                              {isSubPort && <span className="opacity-55 mr-0.5">└</span>}
+                              {displayLabel}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Center Symbol (Proportional Emblem) */}
+                    <div className="self-center flex items-center justify-center px-1 pointer-events-none shrink-0">
+                      <div className="flex items-center justify-center rounded-xl border border-current/15 bg-black/8 p-1">
+                        <HardwareSymbol
+                          symbolKey={node.symbolKeyOverride || def.symbolKey}
+                          stroke={palette.text}
+                          className={nodeH >= 140 ? 'w-12 h-12' : 'w-9 h-9'}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Right Output Ports (pin tip dead-centered on exact x = node.x + NODE_WIDTH + 20 grid line) */}
+                    <div className="flex flex-col items-end flex-1 min-w-0">
+                      {outputs.map((row) => {
+                        const { port, isSubPort, isExpandable, isExpanded, displayLabel, rowHeight } = row;
+                        const isPendingSource =
+                          pendingWire?.nodeId === node.id && pendingWire?.portId === port.id;
+                        const isBusPin = isBusOrInterfacePort(port);
+                        const pinColor = isPendingSource
+                          ? '#ff7f0e'
+                          : isBusPin
+                          ? '#3b5998'
+                          : '#1e293b';
+                        return (
+                          <div
+                            key={port.id}
+                            style={{ height: rowHeight }}
+                            className={`flex items-center justify-end relative pl-1 w-full ${
+                              isSubPort ? 'pr-4' : 'pr-3'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                              onClick={(e) => handlePortClick(e, node, port.id, 'output', port.direction)}
+                              title={`Wire ${port.direction} ${port.name} (${port.width}-bit)`}
+                              className={`text-right font-mono leading-none truncate cursor-crosshair hover:underline ${
+                                isSubPort ? 'text-[9px] opacity-85' : 'text-[10px]'
+                              }`}
+                            >
+                              {displayLabel}
+                              {isSubPort && <span className="opacity-55 ml-0.5">┘</span>}
+                            </button>
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (isExpandable && !pendingWire) {
+                                  toggleExpandPort(node.id, 'out', port.id);
+                                } else {
+                                  handlePortClick(e, node, port.id, 'output', port.direction);
+                                }
+                              }}
                               title={
                                 isExpandable
                                   ? `${isExpanded ? 'Collapse' : 'Expand'} ${port.name} (${port.width}-bit bus) · Click label to wire full bus`
                                   : `Output: ${port.name} (${port.width}-bit ${port.type})`
                               }
-                              className="absolute -right-[15px] top-1/2 -translate-y-1/2 w-[15px] h-[16px] flex items-center justify-start cursor-pointer group/pin"
+                              className="absolute -right-[21px] top-1/2 -translate-y-1/2 w-[21px] h-[16px] flex items-center cursor-pointer group/pin"
                             >
+                              <span
+                                className="w-full"
+                                style={{ height: isBusPin ? 2 : 1.5, backgroundColor: pinColor }}
+                              />
                               {isExpandable ? (
-                                <>
-                                  <span
-                                    className="w-[4px] h-[2px] shrink-0"
-                                    style={{ backgroundColor: pinColor }}
-                                  />
-                                  <span
-                                    className="w-[10px] h-[10px] rounded-[1px] border-[1.4px] bg-white flex items-center justify-center transition-transform group-hover/pin:scale-115"
-                                    style={{ borderColor: pinColor }}
-                                  >
-                                    <svg viewBox="0 0 8 8" className="w-[7px] h-[7px]" fill="none">
-                                      {isExpanded ? (
-                                        <path d="M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
-                                      ) : (
-                                        <path d="M4 1.5V6.5M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
-                                      )}
-                                    </svg>
-                                  </span>
-                                </>
+                                <span
+                                  className="absolute right-0 top-1/2 translate-x-1/2 -translate-y-1/2 w-[10px] h-[10px] rounded-[1px] border-[1.4px] bg-white flex items-center justify-center transition-transform group-hover/pin:scale-115"
+                                  style={{ borderColor: pinColor }}
+                                >
+                                  <svg viewBox="0 0 8 8" className="w-[7px] h-[7px]" fill="none">
+                                    {isExpanded ? (
+                                      <path d="M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
+                                    ) : (
+                                      <path d="M4 1.5V6.5M1.5 4H6.5" stroke={pinColor} strokeWidth="1.4" />
+                                    )}
+                                  </svg>
+                                </span>
                               ) : isBusPin ? (
-                                <>
-                                  <span
-                                    className="w-[5px] h-[2px] shrink-0"
-                                    style={{ backgroundColor: pinColor }}
-                                  />
-                                  <span
-                                    className="w-[8px] h-[8px] rounded-[1px] border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
-                                    style={{ borderColor: pinColor }}
-                                  />
-                                </>
+                                <span
+                                  className="absolute right-0 top-1/2 translate-x-1/2 -translate-y-1/2 w-[8px] h-[8px] rounded-[1px] border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
+                                  style={{ borderColor: pinColor }}
+                                />
                               ) : (
-                                <>
-                                  <span
-                                    className="w-[6px] h-[1.5px] shrink-0"
-                                    style={{ backgroundColor: pinColor }}
-                                  />
-                                  <span
-                                    className="w-[7px] h-[7px] rounded-full border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
-                                    style={{ borderColor: pinColor }}
-                                  />
-                                </>
+                                <span
+                                  className="absolute right-0 top-1/2 translate-x-1/2 -translate-y-1/2 w-[7px] h-[7px] rounded-full border-[1.5px] bg-white transition-transform group-hover/pin:scale-115"
+                                  style={{ borderColor: pinColor }}
+                                />
                               )}
                             </button>
                           </div>

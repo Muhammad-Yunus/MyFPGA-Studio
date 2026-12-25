@@ -1,6 +1,7 @@
 import { COLORLIGHT_BOARDS, getDefaultPinsForRevision } from '../data/boards';
 import { createIdleBuildReport } from '../data/sampleProjects';
 import {
+  BlockColorTheme,
   BoardRevision,
   CanvasNode,
   CanvasWire,
@@ -18,6 +19,11 @@ import {
   sanitizeVerilogModuleSource,
   sanitizeVerilogZeroWidthLiterals,
 } from './verilogParser';
+import {
+  SCHEMATIC_COL_STEP,
+  SCHEMATIC_GRID_SIZE,
+  snapToSchematicGrid,
+} from './wireRouter';
 
 export interface ParsedIcePinInfo {
   id: string;
@@ -334,7 +340,7 @@ export function parseIceFile(filename: string, rawText: string): ParsedIceSummar
   };
 }
 
-function parseIcePortWidth(entry: { name: string; size?: number; range?: string }): number {
+function parseIcePortWidth(entry: { name?: string; size?: number; range?: string }): number {
   if (typeof entry.size === 'number' && entry.size > 0) return entry.size;
   if (entry.range) {
     const m = entry.range.match(/\[(\d+)\s*:\s*(\d+)\]/);
@@ -343,12 +349,142 @@ function parseIcePortWidth(entry: { name: string; size?: number; range?: string 
   return 1;
 }
 
+function getIceBlockPortWidth(data: IceBlock['data']): number {
+  if (data) {
+    const explicit = parseIcePortWidth(data);
+    if (explicit > 1) return explicit;
+    if (Array.isArray(data.pins) && data.pins.length > 0) {
+      return Math.max(1, data.pins.length);
+    }
+  }
+  return 1;
+}
+
+function parseIceParamValue(raw: unknown): { type: 'number' | 'string'; value: number | string; verilogLiteral: string } {
+  const valStr = String(raw ?? '0').trim() || '0';
+  const stripped = valStr.replace(/_/g, '');
+  if (/^-?\d+$/.test(stripped)) {
+    const n = Number(stripped);
+    return { type: 'number', value: n, verilogLiteral: String(n) };
+  }
+  return { type: 'string', value: valStr, verilogLiteral: valStr };
+}
+
 function inferIcePortType(name: string, width: number, forceClock = false): IpPort['type'] {
   if (forceClock) return 'clock';
   const low = name.toLowerCase();
   if (low === 'clk' || low === 'clock' || low.startsWith('clk_') || low.endsWith('_clk')) return 'clock';
   if (low === 'rst' || low === 'rst_n' || low === 'reset') return 'reset';
   return width > 1 ? 'bus' : 'bit';
+}
+
+/**
+ * Maps an Icestudio dependency/block title to a real HardwareSymbol key and theme
+ * consistent with src/data/icestudioBlocks.ts and src/components/HardwareSymbol.tsx.
+ */
+function classifyIceBlockVisual(
+  title: string,
+  rawType = ''
+): { colorTheme: BlockColorTheme; symbolKey: string } {
+  const text = `${title} ${rawType}`.toLowerCase();
+
+  // Timers / Heartbeats / Clock Dividers / Prescalers / Delays
+  if (/corazon|heart|pwm|prescal|clk[-_ ]?div|clock[-_ ]?div|tic[-_ ]?ms|delay/.test(text)) {
+    return { colorTheme: 'gold', symbolKey: 'pwm_waves' };
+  }
+  if (/pll|ehxplll/.test(text)) {
+    return { colorTheme: 'gold', symbolKey: 'sine_pll' };
+  }
+  if (/timer|watchdog/.test(text)) {
+    return { colorTheme: 'gold', symbolKey: 'timer_regs' };
+  }
+
+  // Counters
+  if (/counter|contador|prescaler/.test(text)) {
+    return { colorTheme: 'gold', symbolKey: 'counter_block' };
+  }
+
+  // Flip-flops & Latches
+  if (/\bdff\b|\btff\b|\bjkff\b|\bsrff\b|\brs[-_ ]?ff\b|flip[-_ ]?flop|biestable|latch/.test(text)) {
+    return { colorTheme: 'orange', symbolKey: 'ff_block' };
+  }
+
+  // Registers / Shift registers
+  if (/\breg\b|register|shift[-_ ]?reg/.test(text)) {
+    return { colorTheme: 'orange', symbolKey: 'timer_regs' };
+  }
+
+  // Logic Gates (order specific before generic: XOR/XNOR before OR, NAND before AND)
+  if (/\bxn?or\d*\b/.test(text)) {
+    return { colorTheme: 'orange', symbolKey: 'gate_xor' };
+  }
+  if (/\b(not|inv|inverter)\d*\b/.test(text)) {
+    return { colorTheme: 'orange', symbolKey: 'gate_not' };
+  }
+  if (/\bn?or\d*\b/.test(text)) {
+    return { colorTheme: 'orange', symbolKey: 'gate_or' };
+  }
+  if (/\bn?and\d*\b/.test(text)) {
+    return { colorTheme: 'orange', symbolKey: 'gate_and' };
+  }
+
+  // Mux / Demux / Switcher
+  if (/\bde?mux\b|\bmux\d*\b/.test(text)) {
+    return { colorTheme: 'orange', symbolKey: 'mux_2_1' };
+  }
+
+  // Reset / Debouncer
+  if (/debounce|reset|rst[-_ ]?sync/.test(text)) {
+    return { colorTheme: 'orange', symbolKey: 'reset_sync' };
+  }
+
+  // Constants
+  if (/\b(bit[-_ ]?[01]|const|constant|gen[-_ ]?constant)\b/.test(text)) {
+    return { colorTheme: 'gold', symbolKey: 'bit_const' };
+  }
+
+  // Memory / Storage
+  if (/\bfifo\b/.test(text)) {
+    return { colorTheme: 'gold', symbolKey: 'fifo_queue' };
+  }
+  if (/\b(rom|lut|table)\b/.test(text)) {
+    return { colorTheme: 'gold', symbolKey: 'rom_table' };
+  }
+  if (/\b(ram|bram|ebr|dp16kd|mem)\b/.test(text)) {
+    return { colorTheme: 'gold', symbolKey: 'bram_cylinder' };
+  }
+
+  // Arithmetic / DSP
+  if (/adder|add|sub|mult|mac|alu|dsp|cordic|fir|dds|geu|comp/.test(text)) {
+    return { colorTheme: 'gold', symbolKey: 'dsp_mult' };
+  }
+
+  // Serial & Protocols
+  if (/uart|serial|\btx\b|\brx\b/.test(text)) {
+    return { colorTheme: 'teal', symbolKey: 'uart_arrows' };
+  }
+  if (/\bspi\b/.test(text)) {
+    return { colorTheme: 'brown', symbolKey: 'spi_lines' };
+  }
+  if (/\bi2c\b|twi/.test(text)) {
+    return { colorTheme: 'brown', symbolKey: 'i2c_tristate' };
+  }
+  if (/wishbone|axi|crossbar|bus[-_ ]?bridge/.test(text)) {
+    return { colorTheme: 'brown', symbolKey: 'crossbar_matrix' };
+  }
+
+  // Display / Output peripherals
+  if (/7[-_ ]?seg|seven[-_ ]?seg|disp/.test(text)) {
+    return { colorTheme: 'teal', symbolKey: 'seven_seg' };
+  }
+  if (/\bled\b|neopixel|ws2812/.test(text)) {
+    return { colorTheme: 'teal', symbolKey: 'serial_led' };
+  }
+  if (/tristate|buffer/.test(text)) {
+    return { colorTheme: 'teal', symbolKey: 'buffer_triangle' };
+  }
+
+  return { colorTheme: 'orange', symbolKey: 'chip_logic' };
 }
 
 function wrapIceCodeAsVerilogModule(
@@ -482,7 +618,7 @@ function compileDependencyToVerilog(
 
   for (const b of blocks) {
     if (b.type === 'basic.input') {
-      const width = Math.max(1, (b.data?.pins || []).length || 1);
+      const width = getIceBlockPortWidth(b.data);
       const isClk = Boolean(b.data?.clock);
       const pid = allocPortId(b.data?.name || (isClk ? 'clk' : 'in'), 'in');
       portAliasMap[b.id] = pid;
@@ -495,7 +631,7 @@ function compileDependencyToVerilog(
         type: inferIcePortType(pid, width, isClk),
       });
     } else if (b.type === 'basic.output') {
-      const width = Math.max(1, (b.data?.pins || []).length || 1);
+      const width = getIceBlockPortWidth(b.data);
       const pid = allocPortId(b.data?.name || 'out', 'out');
       portAliasMap[b.id] = pid;
       if (b.data?.name) portAliasMap[b.data.name] = pid;
@@ -508,13 +644,13 @@ function compileDependencyToVerilog(
       });
     } else if ((b.type === 'basic.constant' || b.type === 'basic.memory') && !b.data?.local) {
       const paramName = allocPortId(b.data?.name || 'PARAM', 'PARAM');
-      const valStr = String(b.data?.value ?? '0').trim() || '0';
+      const parsedParam = parseIceParamValue(b.data?.value);
       portAliasMap[b.id] = paramName;
       if (b.data?.name) portAliasMap[b.data.name] = paramName;
       parameters.push({
         name: paramName,
-        type: /^\d+$/.test(valStr) ? 'number' : 'string',
-        defaultValue: /^\d+$/.test(valStr) ? Number(valStr) : valStr,
+        type: parsedParam.type,
+        defaultValue: parsedParam.value,
         description: `Icestudio dependency parameter '${b.data?.name || paramName}'`,
       });
     }
@@ -601,12 +737,15 @@ function compileDependencyToVerilog(
         ownVerilog: verilogCode,
         verilogCode,
         ports: mergedPorts,
-        parameters: rawParams.map((rp) => ({
-          name: rp.name,
-          type: /^\d+$/.test(rp.defaultVal) ? 'number' : 'string',
-          defaultValue: /^\d+$/.test(rp.defaultVal) ? Number(rp.defaultVal) : rp.defaultVal,
-          description: `Icestudio parameter ${rp.name}`,
-        })),
+        parameters: rawParams.map((rp) => {
+          const parsedParam = parseIceParamValue(rp.defaultVal);
+          return {
+            name: rp.name,
+            type: parsedParam.type,
+            defaultValue: parsedParam.value,
+            description: `Icestudio parameter ${rp.name}`,
+          };
+        }),
         portAliasMap,
         helperModuleMap: [],
         helperModules: [],
@@ -890,28 +1029,52 @@ function isValidEcp5Ball(coord: string): boolean {
 const SAFE_COLORLIGHT_OUTPUT_POOL = ['T6', 'C4', 'D4', 'E4', 'D3', 'E3', 'F4', 'P12', 'G3', 'H4', 'N5', 'N3', 'P3', 'P4', 'M4', 'N1'];
 const SAFE_COLORLIGHT_INPUT_POOL = ['M13', 'P11', 'R7', 'P12', 'T3', 'R4', 'L4', 'L5'];
 
+function snapToGrid(value: number, grid = SCHEMATIC_GRID_SIZE): number {
+  return snapToSchematicGrid(value, grid);
+}
+
+/**
+ * Aligns nodes into crisp horizontal bands (matching Icestudio visual rows)
+ * snapped to the 20px canvas grid with 480px column steps (6 exact 20px grid
+ * routing tracks between 300px blocks + 20px stubs) and >=220px vertical band spacing.
+ */
 function spreadOverlappingNodes(nodes: CanvasNode[]): void {
-  const MIN_DX = 350;
-  const MIN_DY = 165;
-  // Iterative deterministic separation preserving relative order
-  for (let pass = 0; pass < 6; pass++) {
-    for (let i = 0; i < nodes.length; i++) {
-      for (let j = i + 1; j < nodes.length; j++) {
-        const a = nodes[i];
-        const b = nodes[j];
-        const dx = Math.abs(a.x - b.x);
-        const dy = Math.abs(a.y - b.y);
-        if (dx < MIN_DX && dy < MIN_DY) {
-          if (dx >= dy) {
-            if (b.x >= a.x) b.x = a.x + MIN_DX;
-            else a.x = b.x + MIN_DX;
-          } else {
-            if (b.y >= a.y) b.y = a.y + MIN_DY;
-            else a.y = b.y + MIN_DY;
-          }
-        }
-      }
+  if (nodes.length === 0) return;
+
+  const MIN_DX = SCHEMATIC_COL_STEP;
+  const MIN_BAND_GAP_Y = 220;
+  const MAX_BAND_GAP_Y = 240;
+  const BAND_MERGE_THRESHOLD_Y = 56;
+
+  // Group nodes into horizontal visual bands by proximity in Y
+  const sortedByY = [...nodes].sort((a, b) => a.y - b.y || a.x - b.x);
+  const bands: CanvasNode[][] = [];
+
+  for (const n of sortedByY) {
+    const lastBand = bands[bands.length - 1];
+    if (lastBand && Math.abs(n.y - lastBand[0].y) <= BAND_MERGE_THRESHOLD_Y) {
+      lastBand.push(n);
+    } else {
+      bands.push([n]);
     }
+  }
+
+  let prevBandY = -Infinity;
+  for (const band of bands) {
+    const avgY = Math.round(band.reduce((acc, n) => acc + n.y, 0) / band.length);
+    const targetY =
+      prevBandY === -Infinity
+        ? snapToGrid(Math.min(Math.max(avgY, 60), 100))
+        : snapToGrid(Math.min(Math.max(avgY, prevBandY + MIN_BAND_GAP_Y), prevBandY + MAX_BAND_GAP_Y));
+    band.sort((a, b) => a.x - b.x || a.id.localeCompare(b.id));
+
+    let prevX = -Infinity;
+    for (const n of band) {
+      n.y = targetY;
+      n.x = snapToGrid(prevX === -Infinity ? n.x : Math.max(n.x, prevX + MIN_DX));
+      prevX = n.x;
+    }
+    prevBandY = targetY;
   }
 }
 
@@ -936,8 +1099,8 @@ export function migrateIceToEcp5WithReport(
         id: b.id,
         blockId: b.type.replace(/^ecp5\./, ''),
         instanceName: b.data?.name || b.id,
-        x: b.position?.x || 100,
-        y: b.position?.y || 120,
+        x: snapToGrid(b.position?.x ?? 100),
+        y: snapToGrid(b.position?.y ?? 120),
         parameterValues: paramObj,
         customVerilog: b.data?.code,
       };
@@ -1090,8 +1253,8 @@ export function migrateIceToEcp5WithReport(
       continue;
     }
 
-    const x = Math.round(((b.position?.x ?? 0) - baseOffsetX) * 1.65) + 60;
-    const y = Math.round(((b.position?.y ?? 0) - baseOffsetY) * 1.35) + 60;
+    const x = snapToGrid(((b.position?.x ?? 0) - baseOffsetX) * 2.2 + 40);
+    const y = snapToGrid(((b.position?.y ?? 0) - baseOffsetY) * 1.4 + 60);
 
     // 1. Physical / Clock Input Block
     if (b.type === 'basic.input') {
@@ -1125,7 +1288,7 @@ export function migrateIceToEcp5WithReport(
         instanceName: sigList[0],
         titleOverride: `${isClk ? 'CLK' : 'IN'}: ${b.data?.name || sigList[0]} [${primaryPin}]`,
         colorThemeOverride: 'teal',
-        symbolKeyOverride: isClk ? 'sine_wave' : 'pullup_switch',
+        symbolKeyOverride: isClk ? 'sine_pll' : 'pullup_switch',
         portsOverride: [
           {
             id: 'out',
@@ -1175,11 +1338,14 @@ export function migrateIceToEcp5WithReport(
       });
 
       const primaryPin = pins[pins.length - sigList.length]?.physicalPin || 'T6';
+      const firstPinName = (pinEntries[0]?.name || '').trim();
+      const displayOutName =
+        firstPinName && firstPinName.toUpperCase() !== 'NULL' ? firstPinName : b.data?.name || sigList[0];
       nodes.push({
         id: b.id,
         blockId: 'ice_output_pin',
         instanceName: sigList[0],
-        titleOverride: `OUT: ${b.data?.name || sigList[0]} [${primaryPin}]`,
+        titleOverride: `OUT: ${displayOutName} [${primaryPin}]`,
         colorThemeOverride: 'teal',
         symbolKeyOverride: 'serial_led',
         portsOverride: [
@@ -1213,7 +1379,7 @@ export function migrateIceToEcp5WithReport(
         instanceName: instName,
         titleOverride: `CONST: ${b.data?.name ? `${b.data.name} = ` : ''}${val}`,
         colorThemeOverride: 'gold',
-        symbolKeyOverride: 'chip_logic',
+        symbolKeyOverride: 'bit_const',
         portsOverride: [{ id: 'constant-out', name: val, direction: 'output', width: 32, type: 'bus' }],
         x,
         y,
@@ -1259,7 +1425,7 @@ export function migrateIceToEcp5WithReport(
         instanceName: allocSignalName(b.data?.name || modName, 'u'),
         titleOverride: rawTitle,
         colorThemeOverride: 'orange',
-        symbolKeyOverride: 'chip_logic',
+        symbolKeyOverride: 'code_block',
         portsOverride: parsedMod.ports,
         x,
         y,
@@ -1279,13 +1445,15 @@ export function migrateIceToEcp5WithReport(
       const paramDefaults: Record<string, string | number | boolean> = {};
       for (const p of compiled.parameters) paramDefaults[p.name] = p.defaultValue;
 
+      const visual = classifyIceBlockVisual(title, b.type);
+
       nodes.push({
         id: b.id,
         blockId: 'ice_module',
         instanceName: allocSignalName(b.data?.name || title, 'u'),
         titleOverride: title,
-        colorThemeOverride: compiled.isTimerOrClock ? 'gold' : 'orange',
-        symbolKeyOverride: compiled.isTimerOrClock ? 'pulse_pwm' : 'chip_logic',
+        colorThemeOverride: visual.colorTheme,
+        symbolKeyOverride: visual.symbolKey,
         portsOverride: [...compiled.ports],
         x,
         y,
@@ -1374,12 +1542,18 @@ export function migrateIceToEcp5WithReport(
     });
   });
 
-  // Ensure any ice_constant driving a block directly below/above it sits cleanly to the left of target
+  // Align constants directly left of target (0-bend wire) and keep output pins clear of driver right edge
   for (const w of wires) {
     const src = nodes.find((n) => n.id === w.sourceNodeId);
     const tgt = nodes.find((n) => n.id === w.targetNodeId);
-    if (src?.blockId === 'ice_constant' && tgt && tgt.x < src.x + 340) {
-      tgt.x = src.x + 340;
+    if (!src || !tgt) continue;
+    if (src.blockId === 'ice_constant') {
+      if (tgt.x < src.x + SCHEMATIC_COL_STEP) {
+        tgt.x = snapToGrid(src.x + SCHEMATIC_COL_STEP);
+      }
+      src.y = tgt.y;
+    } else if (tgt.blockId === 'ice_output_pin' && tgt.x < src.x + SCHEMATIC_COL_STEP) {
+      tgt.x = snapToGrid(src.x + SCHEMATIC_COL_STEP);
     }
   }
   spreadOverlappingNodes(nodes);
@@ -1419,19 +1593,28 @@ export function migrateIceToEcp5WithReport(
         bufferType: 'Direct (25MHz OSC)',
         connector: 'OSC',
       });
-      // Shift existing schematic nodes right so the implicit clock block sits cleanly on the left
-      const shiftX = opts.clockMode !== 'direct_25m' ? 700 : 360;
-      for (const existing of nodes) existing.x += shiftX;
+      // Shift existing schematic nodes right so the implicit clock block sits cleanly in column 0
+      const shiftX = opts.clockMode !== 'direct_25m' ? SCHEMATIC_COL_STEP * 2 : SCHEMATIC_COL_STEP;
+      for (const existing of nodes) existing.x = snapToGrid(existing.x + shiftX);
+      // Align clock vertically with the median Y of its consumer blocks for shortest routing runs
+      const consumerYs = unwiredClockTargets
+        .map((t) => nodes.find((n) => n.id === t.nodeId)?.y)
+        .filter((v): v is number => typeof v === 'number')
+        .sort((a, b) => a - b);
+      const clkY =
+        consumerYs.length > 0
+          ? snapToGrid(consumerYs[Math.floor(consumerYs.length / 2)])
+          : snapToGrid(nodes[0]?.y || 200);
       clkSourceNode = {
         id: 'ice-sys-clk',
         blockId: 'ice_input_pin',
         instanceName: clkSig,
         titleOverride: `CLK: ${clkSig} [${clkPin}]`,
         colorThemeOverride: 'teal',
-        symbolKeyOverride: 'sine_wave',
+        symbolKeyOverride: 'sine_pll',
         portsOverride: [{ id: 'out', name: 'out', direction: 'output', width: 1, type: 'clock' }],
         x: 40,
-        y: Math.max(80, Math.round((nodes[0]?.y || 180) + 40)),
+        y: clkY,
         parameterValues: { SIGNAL: clkSig, SIGNALS: clkSig, PIN: clkPin, CLOCK: true },
       };
       nodes.unshift(clkSourceNode);
@@ -1443,8 +1626,8 @@ export function migrateIceToEcp5WithReport(
         id: 'ice-sys-pll',
         blockId: 'ecppll',
         instanceName: 'sys_clk_pll',
-        x: clkSourceNode.x + 340,
-        y: clkSourceNode.y,
+        x: snapToGrid(clkSourceNode.x + SCHEMATIC_COL_STEP),
+        y: snapToGrid(clkSourceNode.y),
         parameterValues: {
           CLKI_DIV: 1,
           CLKFB_DIV: 24,

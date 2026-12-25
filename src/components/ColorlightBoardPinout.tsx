@@ -20,7 +20,7 @@ interface HeaderGeometry {
   width: number;
 }
 
-// Photo dimensions of /assets/aistudio/colorlight_5a_75e_0e234fb6.webp
+// Photo dimensions of /colorlight_5a_75e_0e234fb6.webp
 const PCB_W = 2496;
 const PCB_H = 1662;
 const PCB_Y = 168;

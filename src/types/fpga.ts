@@ -311,6 +311,8 @@ export interface IceBlock {
     value?: string | number;
     list?: string;
     format?: number;
+    size?: number;
+    range?: string;
     blockColor?: string;
     readonly?: boolean;
     virtual?: boolean;

@@ -23,7 +23,21 @@ import {
 import { SAMPLE_ICE_FILES, migrateIceToEcp5WithReport, parseIceFile } from '../src/utils/iceParser';
 import { computeCompactTidyLayout } from '../src/utils/canvasLayout';
 import { getExpandedSubPorts, parsePortSliceId } from '../src/utils/portSlice';
-import { NodeRect, WireRouterInput, routeSchematicWires } from '../src/utils/wireRouter';
+import {
+  NodeRect,
+  SCHEMATIC_BODY_PAD_TOP,
+  SCHEMATIC_COL_STEP,
+  SCHEMATIC_GRID_SIZE,
+  SCHEMATIC_HEADER_HEIGHT,
+  SCHEMATIC_NODE_WIDTH,
+  SCHEMATIC_PORT_ROW_HEIGHT,
+  SCHEMATIC_PORT_STUB_LEN,
+  WireRouterInput,
+  computeMinCorridorGap,
+  constrainDraggedNodePosition,
+  getSchematicNodeHeight,
+  routeSchematicWires,
+} from '../src/utils/wireRouter';
 
 describe('Verilog-2001 Parser & Toolchain Log Parser', () => {
   it('parses ANSI module parameters, bus widths, and directions accurately', () => {
@@ -509,24 +523,42 @@ describe('Vivado Bus Expansion & Compact Cycle-Safe Tidy Layout', () => {
     expect(topV).toContain('.dina(net_in_ebr_dina)');
   });
 
-  it('produces compact consecutive columns without wide cycle-induced gaps in Tidy Layout', () => {
+  it('produces compact consecutive 20px grid-snapped columns without wide cycle-induced gaps in Tidy Layout', () => {
     for (const proj of INITIAL_PROJECTS) {
-      const arranged = computeCompactTidyLayout(proj.nodes, proj.wires, () => 180, 296);
+      const arranged = computeCompactTidyLayout(proj.nodes, proj.wires, () => 180, SCHEMATIC_NODE_WIDTH);
       const uniqueXs = Array.from(new Set(arranged.map((n) => n.x))).sort((a, b) => a - b);
-      // Consecutive 380px columns starting at x=40: no skipped/empty columns!
-      uniqueXs.forEach((xVal, idx) => {
-        expect(xVal).toBe(40 + idx * 380);
-      });
+      // Starts at x=40, every column is on the 20px grid with clean corridor spacing (420..480px step)
+      expect(uniqueXs[0]).toBe(40);
+      for (let i = 0; i < uniqueXs.length; i++) {
+        expect(uniqueXs[i] % SCHEMATIC_GRID_SIZE).toBe(0);
+        if (i > 0) {
+          const step = uniqueXs[i] - uniqueXs[i - 1];
+          expect(step).toBeGreaterThanOrEqual(SCHEMATIC_NODE_WIDTH + SCHEMATIC_PORT_STUB_LEN * 2 + 80);
+          // 9-net corridor in PicoRV32 SoC requires 60 + 9*20 = 240px gap (540px step) to preserve 20px pin escapes
+          expect(step).toBeLessThanOrEqual(SCHEMATIC_COL_STEP + 60);
+        }
+      }
     }
     // Specifically verify blinky_uart_hub75 (which has TOP_LOGIC <-> EBR cycle) stays <= 4 columns
     const blinkyArranged = computeCompactTidyLayout(
       INITIAL_PROJECTS[0].nodes,
       INITIAL_PROJECTS[0].wires,
       () => 180,
-      296
+      SCHEMATIC_NODE_WIDTH
     );
-    const maxColX = Math.max(...blinkyArranged.map((n) => n.x));
-    expect(maxColX).toBeLessThanOrEqual(40 + 3 * 380);
+    const uniqueBlinkyXs = Array.from(new Set(blinkyArranged.map((n) => n.x)));
+    expect(uniqueBlinkyXs.length).toBeLessThanOrEqual(4);
+    // And verify riscv_picorv32_uart_soc keeps PLL strictly between BOARD_5A75E and rv32_core
+    const socArranged = computeCompactTidyLayout(
+      INITIAL_PROJECTS[1].nodes,
+      INITIAL_PROJECTS[1].wires,
+      () => 180,
+      SCHEMATIC_NODE_WIDTH
+    );
+    const byName = (name: string) => socArranged.find((n) => n.instanceName === name)!;
+    expect(byName('BOARD_5A75E').x).toBeLessThan(byName('soc_pll').x);
+    expect(byName('soc_pll').x).toBeLessThan(byName('rv32_core').x);
+    expect(byName('rv32_core').x).toBeLessThan(byName('wb_xbar').x);
   });
 
   it('resolves real Icestudio inputLabel -> outputLabel tunnels, deduplicates diamond DAG deps, and verifies J1-J16 pin uniqueness', async () => {
@@ -1160,6 +1192,25 @@ describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
 
     for (const rw of routed.wires) {
       expect(rw.pts.length, `${label} wire ${rw.id} has < 2 pts`).toBeGreaterThanOrEqual(2);
+      // Mandatory 1-grid (20px) straight horizontal escape out of output pin and into input pin
+      const [sx0, sy0] = rw.pts[0];
+      const [sx1, sy1] = rw.pts[1];
+      expect(
+        sy1 === sy0 && sx1 >= sx0 + SCHEMATIC_GRID_SIZE,
+        `${label} wire ${rw.id} (${rw.netKey}) violates output 20px escape: (${sx0},${sy0})->(${sx1},${sy1})`
+      ).toBe(true);
+      const [tx0, ty0] = rw.pts[rw.pts.length - 2];
+      const [tx1, ty1] = rw.pts[rw.pts.length - 1];
+      expect(
+        ty0 === ty1 && tx0 <= tx1 - SCHEMATIC_GRID_SIZE,
+        `${label} wire ${rw.id} (${rw.netKey}) violates input 20px escape: (${tx0},${ty0})->(${tx1},${ty1})`
+      ).toBe(true);
+      for (const [px, py] of rw.pts) {
+        expect(
+          px % SCHEMATIC_GRID_SIZE === 0 && py % SCHEMATIC_GRID_SIZE === 0,
+          `${label} wire ${rw.id} (${rw.netKey}) off-grid vertex (${px},${py})`
+        ).toBe(true);
+      }
       for (let i = 0; i < rw.pts.length - 1; i++) {
         const [ax, ay] = rw.pts[i];
         const [bx, by] = rw.pts[i + 1];
@@ -1194,6 +1245,13 @@ describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
       }
     }
 
+    for (const j of routed.junctions) {
+      expect(
+        j.x % SCHEMATIC_GRID_SIZE === 0 && j.y % SCHEMATIC_GRID_SIZE === 0,
+        `${label} junction off-grid (${j.x},${j.y}) for ${j.netKey}`
+      ).toBe(true);
+    }
+
     // Check zero collinear overlap between distinct nets
     for (let i = 0; i < allSegs.length; i++) {
       const a = allSegs[i];
@@ -1221,21 +1279,27 @@ describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
       }
     }
 
+    // Check zero kissing corners / fake 4-way '+' / fake T-junctions between distinct nets
+    for (const rw of routed.wires) {
+      for (let i = 1; i < rw.pts.length - 1; i++) {
+        const [bx, by] = rw.pts[i];
+        for (const s of allSegs) {
+          if (s.netKey === rw.netKey) continue;
+          const onH = s.ay === s.by && s.ay === by && bx >= Math.min(s.ax, s.bx) && bx <= Math.max(s.ax, s.bx);
+          const onV = s.ax === s.bx && s.ax === bx && by >= Math.min(s.ay, s.by) && by <= Math.max(s.ay, s.by);
+          expect(
+            onH || onV,
+            `${label} corner collision at (${bx},${by}): bend of ${rw.netKey} (${rw.id}) touches ${s.netKey} (${s.wireId}) [(${s.ax},${s.ay})->(${s.bx},${s.by})]`
+          ).toBe(false);
+        }
+      }
+    }
+
     return routed;
   }
 
   function buildRouterInputsFromProject(proj: FpgaProject): { rects: NodeRect[]; wires: WireRouterInput[] } {
-    const NODE_WIDTH = 296;
-    const PORT_STUB = 10;
     const nodesById = new Map(proj.nodes.map((n) => [n.id, n]));
-    const rects: NodeRect[] = proj.nodes.map((n) => ({
-      id: n.id,
-      x1: Math.round(n.x),
-      y1: Math.round(n.y),
-      x2: Math.round(n.x + NODE_WIDTH),
-      y2: Math.round(n.y + 180),
-    }));
-
     const outCount = new Map<string, Map<string, number>>();
     const inCount = new Map<string, Map<string, number>>();
     for (const w of proj.wires) {
@@ -1248,6 +1312,20 @@ describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
       if (!im.has(w.targetPortId)) im.set(w.targetPortId, im.size);
     }
 
+    const rects: NodeRect[] = proj.nodes.map((n) => {
+      const ins = inCount.get(n.id)?.size ?? 0;
+      const outs = outCount.get(n.id)?.size ?? 0;
+      const h = getSchematicNodeHeight(Math.max(ins, 4), Math.max(outs, 4));
+      return {
+        id: n.id,
+        x1: Math.round(n.x),
+        y1: Math.round(n.y),
+        x2: Math.round(n.x + SCHEMATIC_NODE_WIDTH),
+        y2: Math.round(n.y + h),
+      };
+    });
+
+    const baseOffsetY = SCHEMATIC_HEADER_HEIGHT + SCHEMATIC_BODY_PAD_TOP + SCHEMATIC_PORT_ROW_HEIGHT / 2;
     const wires: WireRouterInput[] = [];
     for (const w of proj.wires) {
       const sn = nodesById.get(w.sourceNodeId);
@@ -1262,8 +1340,16 @@ describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
         sourcePortId: w.sourcePortId,
         targetNodeId: w.targetNodeId,
         targetPortId: w.targetPortId,
-        p1: { x: sn.x + NODE_WIDTH + PORT_STUB, y: sn.y + 68 + si * 22, direction: 'output' },
-        p2: { x: tn.x - PORT_STUB, y: tn.y + 68 + ti * 22, direction: 'input' },
+        p1: {
+          x: sn.x + SCHEMATIC_NODE_WIDTH + SCHEMATIC_PORT_STUB_LEN,
+          y: sn.y + baseOffsetY + si * SCHEMATIC_PORT_ROW_HEIGHT,
+          direction: 'output',
+        },
+        p2: {
+          x: tn.x - SCHEMATIC_PORT_STUB_LEN,
+          y: tn.y + baseOffsetY + ti * SCHEMATIC_PORT_ROW_HEIGHT,
+          direction: 'input',
+        },
         isBus: w.sourcePortId.includes('data') || w.sourcePortId.includes('addr') || w.sourcePortId.includes('rgb'),
       });
     }
@@ -1287,26 +1373,51 @@ describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
       autoLpfHub75: false,
       groupHierarchy: true,
     }).project;
-    proj.nodes = computeCompactTidyLayout(proj.nodes, proj.wires, () => 180, 296);
+    proj.nodes = computeCompactTidyLayout(proj.nodes, proj.wires, () => 180, SCHEMATIC_NODE_WIDTH);
 
-    // Must fold overly wide 7-rank ring into at most 4 consecutive columns across >= 2 vertical bands
+    // Vivado IP Integrator style: keep sequential ring in ONE straight left-to-right spine (NO awkward row folding)
+    // with LED outputs aligned symmetrically on the top lane and CONST -> Heartbeat aligned on the bottom lane.
     const uniqueXs = Array.from(new Set(proj.nodes.map((n) => n.x))).sort((a, b) => a - b);
-    const uniqueYs = Array.from(new Set(proj.nodes.map((n) => n.y))).sort((a, b) => a - b);
-    expect(uniqueXs.length).toBeLessThanOrEqual(4);
-    expect(uniqueYs.length).toBeGreaterThanOrEqual(2);
-    uniqueXs.forEach((xVal, idx) => expect(xVal).toBe(40 + idx * 380));
+    expect(uniqueXs.length).toBe(6);
+    expect(uniqueXs[0]).toBe(40);
+    uniqueXs.forEach((xVal) => expect(xVal % SCHEMATIC_GRID_SIZE).toBe(0));
 
-    // Must preserve logical ring order (NOT break at dff-0 -> dff-1!)
     const posOf = (id: string) => proj.nodes.find((n) => n.id === id)!;
+    const clk = posOf('ice-sys-clk');
     const d0 = posOf('dff-0');
     const d1 = posOf('dff-1');
     const d2 = posOf('dff-2');
     const d3 = posOf('dff-3');
     const uNot = posOf('not-0');
-    expect(d0.y).toBeLessThan(d2.y); // Band 0 before Band 1
-    expect(d0.x).toBeLessThan(d1.x); // dff-0 left of dff-1
-    expect(d2.x).toBeLessThan(d3.x); // dff-2 left of dff-3
-    expect(d3.x).toBeLessThan(uNot.x); // dff-3 left of not-0
+    const l0 = posOf('led-0');
+    const l1 = posOf('led-1');
+    const l2 = posOf('led-2');
+    const l3 = posOf('led-3');
+    const c500 = posOf('const-500');
+    const hb = posOf('hb-0');
+
+    // Main horizontal spine: strictly left-to-right on the exact same Y baseline
+    expect(clk.x).toBeLessThan(d0.x);
+    expect(d0.x).toBeLessThan(d1.x);
+    expect(d1.x).toBeLessThan(d2.x);
+    expect(d2.x).toBeLessThan(d3.x);
+    expect(d3.x).toBeLessThan(uNot.x);
+    expect(clk.y).toBe(d0.y);
+    expect(d0.y).toBe(d1.y);
+    expect(d1.y).toBe(d2.y);
+    expect(d2.y).toBe(d3.y);
+    expect(d3.y).toBe(uNot.y);
+
+    // Top lane: all LEDs aligned on the same Y strictly above the spine
+    expect(l0.y).toBeLessThan(d0.y);
+    expect(l0.y).toBe(l1.y);
+    expect(l1.y).toBe(l2.y);
+    expect(l2.y).toBe(l3.y);
+
+    // Bottom lane: CONST 500 -> Heartbeat aligned on the same Y strictly below the spine
+    expect(c500.y).toBeGreaterThan(d0.y);
+    expect(c500.y).toBe(hb.y);
+    expect(c500.x).toBeLessThan(hb.x);
 
     const { rects, wires } = buildRouterInputsFromProject(proj);
     const routedOn = assertValidRouting('ring_dffs [ON]', wires, rects, true);
@@ -1315,36 +1426,221 @@ describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
     expect(routedOn.junctions.length).toBeGreaterThanOrEqual(2);
   });
 
-  it('allocates distinct well-spaced vertical tracks in a dense 6-net adjacent-column corridor', () => {
-    // Mirrors the close-up TOP_LOGIC -> dp16kd_bram_4k corridor (colStep=380, NODE_WIDTH=296, stub=10 => 64px tip gap)
+  it('allocates distinct 20px grid-snapped vertical tracks in a dense 6-net adjacent-column corridor', () => {
+    // Mirrors the close-up TOP_LOGIC -> dp16kd_bram_4k corridor (colStep=480, NODE_WIDTH=300, stub=20 => 6 exact 20px grid tracks)
     const rects: NodeRect[] = [
-      { id: 'left', x1: 40, y1: 100, x2: 336, y2: 310 },
-      { id: 'right', x1: 420, y1: 160, x2: 716, y2: 370 },
+      { id: 'left', x1: 40, y1: 100, x2: 340, y2: 300 },
+      { id: 'right', x1: 520, y1: 160, x2: 820, y2: 360 },
     ];
     const wires: WireRouterInput[] = [
-      { id: 'w1', netKey: 'left:wea', sourceNodeId: 'left', sourcePortId: 'wea', targetNodeId: 'right', targetPortId: 'wea', p1: { x: 346, y: 150, direction: 'output' }, p2: { x: 410, y: 210, direction: 'input' }, isBus: false },
-      { id: 'w2', netKey: 'left:addr', sourceNodeId: 'left', sourcePortId: 'addr', targetNodeId: 'right', targetPortId: 'addr', p1: { x: 346, y: 174, direction: 'output' }, p2: { x: 410, y: 234, direction: 'input' }, isBus: true },
-      { id: 'w3', netKey: 'left:wdata', sourceNodeId: 'left', sourcePortId: 'wdata', targetNodeId: 'right', targetPortId: 'dina', p1: { x: 346, y: 198, direction: 'output' }, p2: { x: 410, y: 258, direction: 'input' }, isBus: true },
-      { id: 'w4', netKey: 'left:rgb', sourceNodeId: 'left', sourcePortId: 'rgb', targetNodeId: 'right', targetPortId: 'rgb', p1: { x: 346, y: 222, direction: 'output' }, p2: { x: 410, y: 282, direction: 'input' }, isBus: true },
-      { id: 'w5', netKey: 'left:sync', sourceNodeId: 'left', sourcePortId: 'sync', targetNodeId: 'right', targetPortId: 'sync', p1: { x: 346, y: 246, direction: 'output' }, p2: { x: 410, y: 306, direction: 'input' }, isBus: true },
-      { id: 'w6', netKey: 'left:clk', sourceNodeId: 'left', sourcePortId: 'clk', targetNodeId: 'right', targetPortId: 'clka', p1: { x: 346, y: 270, direction: 'output' }, p2: { x: 410, y: 190, direction: 'input' }, isBus: false },
+      { id: 'w1', netKey: 'left:wea', sourceNodeId: 'left', sourcePortId: 'wea', targetNodeId: 'right', targetPortId: 'wea', p1: { x: 360, y: 160, direction: 'output' }, p2: { x: 500, y: 220, direction: 'input' }, isBus: false },
+      { id: 'w2', netKey: 'left:addr', sourceNodeId: 'left', sourcePortId: 'addr', targetNodeId: 'right', targetPortId: 'addr', p1: { x: 360, y: 180, direction: 'output' }, p2: { x: 500, y: 240, direction: 'input' }, isBus: true },
+      { id: 'w3', netKey: 'left:wdata', sourceNodeId: 'left', sourcePortId: 'wdata', targetNodeId: 'right', targetPortId: 'dina', p1: { x: 360, y: 200, direction: 'output' }, p2: { x: 500, y: 260, direction: 'input' }, isBus: true },
+      { id: 'w4', netKey: 'left:rgb', sourceNodeId: 'left', sourcePortId: 'rgb', targetNodeId: 'right', targetPortId: 'rgb', p1: { x: 360, y: 220, direction: 'output' }, p2: { x: 500, y: 280, direction: 'input' }, isBus: true },
+      { id: 'w5', netKey: 'left:sync', sourceNodeId: 'left', sourcePortId: 'sync', targetNodeId: 'right', targetPortId: 'sync', p1: { x: 360, y: 240, direction: 'output' }, p2: { x: 500, y: 300, direction: 'input' }, isBus: true },
+      { id: 'w6', netKey: 'left:clk', sourceNodeId: 'left', sourcePortId: 'clk', targetNodeId: 'right', targetPortId: 'clka', p1: { x: 360, y: 260, direction: 'output' }, p2: { x: 500, y: 200, direction: 'input' }, isBus: false },
     ];
 
     const routed = assertValidRouting('dense_corridor [ON]', wires, rects, true);
     assertValidRouting('dense_corridor [OFF]', wires, rects, false);
 
-    // Every single net must have a unique vertical X coordinate separated by >= 5px
+    // Every single net must have a unique primary vertical trunk X coordinate separated by >= 20px on exact grid lines
     const vXs = routed.wires.map((rw) => {
-      const vSeg = rw.pts.find((p, i) => i < rw.pts.length - 1 && p[0] === rw.pts[i + 1][0]);
-      return vSeg ? vSeg[0] : -1;
+      let bestX = -1;
+      let bestLen = -1;
+      for (let i = 0; i < rw.pts.length - 1; i++) {
+        const [ax, ay] = rw.pts[i];
+        const [bx, by] = rw.pts[i + 1];
+        if (ax === bx) {
+          const len = Math.abs(by - ay);
+          if (len > bestLen) {
+            bestLen = len;
+            bestX = ax;
+          }
+        }
+      }
+      return bestX;
     });
     const sortedXs = [...vXs].sort((a, b) => a - b);
     expect(new Set(sortedXs).size).toBe(6);
     for (let i = 0; i < sortedXs.length - 1; i++) {
-      expect(sortedXs[i + 1] - sortedXs[i]).toBeGreaterThanOrEqual(5);
+      expect(sortedXs[i + 1] - sortedXs[i]).toBeGreaterThanOrEqual(SCHEMATIC_GRID_SIZE);
     }
   });
+
+  it('maps real Icestudio blocks to valid HardwareSymbols, preserves 32-bit dep ports & underscore params, and aligns bands cleanly', () => {
+    const sample = SAMPLE_ICE_FILES['03. Ring of four DFFs.ice'];
+    const parsed = parseIceFile(sample.filename, JSON.stringify(sample.json));
+    const report = migrateIceToEcp5WithReport(parsed, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    });
+    const proj = report.project;
+
+    const validSymbols = new Set([
+      'board_pcb', 'sine_pll', 'chip_logic', 'riscv_cpu', 'vex_cpu', 'bram_cylinder',
+      'led_matrix', 'pullup_switch', 'serial_led', 'uart_arrows', 'reset_sync',
+      'timer_regs', 'clk_div', 'pwm_waves', 'quad_enc', 'fifo_queue', 'rom_table',
+      'dma_arrows', 'dsp_mult', 'fir_taps', 'dds_nco', 'cordic_axes', 'crossbar_matrix',
+      'axi_bridge', 'rj45_eth', 'mdio_shift', 'can_bus', 'sd_card', 'spi_lines',
+      'i2c_tristate', 'tristate_buf', 'buffer_triangle', 'video_sync', 'hdmi_tmds',
+      'neopixel_chain', 'ila_wave', 'watchdog_clock', 'gate_and', 'gate_or', 'gate_xor',
+      'gate_not', 'mux_2_1', 'ff_block', 'counter_block', 'seven_seg', 'info_note',
+      'code_block', 'bit_const',
+    ]);
+
+    for (const node of proj.nodes) {
+      if (node.symbolKeyOverride) {
+        expect(validSymbols.has(node.symbolKeyOverride), `Invalid symbol key: ${node.symbolKeyOverride}`).toBe(true);
+      }
+      expect(node.x % 20).toBe(0);
+      expect(node.y % 20).toBe(0);
+    }
+
+    const byId = (id: string) => proj.nodes.find((n) => n.id === id)!;
+    expect(byId('ice-sys-clk').symbolKeyOverride).toBe('sine_pll');
+    expect(byId('dff-0').symbolKeyOverride).toBe('ff_block');
+    expect(byId('dff-0').colorThemeOverride).toBe('orange');
+    expect(byId('not-0').symbolKeyOverride).toBe('gate_not');
+    expect(byId('const-500').symbolKeyOverride).toBe('bit_const');
+    expect(byId('const-500').colorThemeOverride).toBe('gold');
+    expect(byId('hb-0').symbolKeyOverride).toBe('pwm_waves');
+    expect(byId('hb-0').colorThemeOverride).toBe('gold');
+
+    // Sibling DFFs + NOT share exact same horizontal band Y and >=480px column spacing
+    expect(byId('dff-0').y).toBe(byId('dff-1').y);
+    expect(byId('dff-1').y).toBe(byId('dff-2').y);
+    expect(byId('dff-2').y).toBe(byId('dff-3').y);
+    expect(byId('dff-3').y).toBe(byId('not-0').y);
+    expect(byId('dff-1').x - byId('dff-0').x).toBeGreaterThanOrEqual(SCHEMATIC_COL_STEP);
+    // Constant sits horizontally aligned directly left of its target
+    expect(byId('const-500').y).toBe(byId('hb-0').y);
+    expect(byId('hb-0').x - byId('const-500').x).toBeGreaterThanOrEqual(SCHEMATIC_COL_STEP);
+
+    // Imported layout routes cleanly with zero block crossings & zero overlaps
+    const { rects, wires } = buildRouterInputsFromProject(proj);
+    assertValidRouting('imported_ring_dffs [ON]', wires, rects, true);
+
+    // Real Icestudio dependency with size/range 32-bit ports and underscore numeric parameter
+    const busDepIce = JSON.stringify({
+      version: '1.2',
+      package: { name: 'Bus_Param_Test' },
+      design: {
+        board: 'alhambra-ii',
+        graph: {
+          blocks: [
+            { id: 'c500', type: 'basic.constant', position: { x: 100, y: 100 }, data: { name: '', value: '500', local: false } },
+            { id: 'hb', type: 'dep_heart', position: { x: 260, y: 100 }, data: {} },
+            { id: 'led0', type: 'basic.output', position: { x: 460, y: 100 }, data: { name: 'LED', pins: [{ index: '0', name: 'LED0', value: '45' }] } },
+          ],
+          wires: [
+            { source: { block: 'c500', port: 'constant-out' }, target: { block: 'hb', port: 'ms' } },
+            { source: { block: 'hb', port: 'out' }, target: { block: 'led0', port: 'in' } },
+          ],
+        },
+      },
+      dependencies: {
+        dep_heart: {
+          version: '1.2',
+          package: { name: 'Heart-tic-ms-32bits' },
+          design: {
+            board: 'alhambra-ii',
+            graph: {
+              blocks: [
+                { id: 'clk', type: 'basic.input', position: { x: 0, y: 0 }, data: { name: 'clk', clock: true } },
+                { id: 'fparam', type: 'basic.constant', position: { x: 100, y: 0 }, data: { name: 'F', value: '12_000_000', local: false } },
+                { id: 'mparam', type: 'basic.constant', position: { x: 100, y: 60 }, data: { name: 'ms', value: '1', local: false } },
+                { id: 'out', type: 'basic.output', position: { x: 300, y: 0 }, data: { name: 'out' } },
+                { id: 'sub', type: 'dep_bus32', position: { x: 200, y: 0 }, data: {} },
+              ],
+              wires: [
+                { source: { block: 'clk', port: 'out' }, target: { block: 'sub', port: 'clk' } },
+                { source: { block: 'sub', port: 'n' }, target: { block: 'out', port: 'in' } },
+              ],
+            },
+          },
+        },
+        dep_bus32: {
+          version: '1.2',
+          package: { name: 'Delay-32bits' },
+          design: {
+            board: 'alhambra-ii',
+            graph: {
+              blocks: [
+                { id: 'clk', type: 'basic.input', position: { x: 0, y: 0 }, data: { name: 'clk', clock: true } },
+                { id: 'tin', type: 'basic.input', position: { x: 0, y: 60 }, data: { name: 'T', range: '[31:0]', size: 32 } },
+                { id: 'nout', type: 'basic.output', position: { x: 300, y: 0 }, data: { name: 'n', range: '[31:0]', size: 32 } },
+                { id: 'code', type: 'basic.code', position: { x: 140, y: 20 }, data: { code: 'assign n = T;', ports: { in: [{ name: 'clk' }, { name: 'T', size: 32 }], out: [{ name: 'n', size: 32 }] } } },
+              ],
+              wires: [
+                { source: { block: 'clk', port: 'out' }, target: { block: 'code', port: 'clk' } },
+                { source: { block: 'tin', port: 'out' }, target: { block: 'code', port: 'T' } },
+                { source: { block: 'code', port: 'n' }, target: { block: 'nout', port: 'in' } },
+              ],
+            },
+          },
+        },
+      },
+    });
+    const parsedBus = parseIceFile('bus_param.ice', busDepIce);
+    const busReport = migrateIceToEcp5WithReport(parsedBus, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    });
+    const hbNode = busReport.project.nodes.find((n) => n.id === 'hb')!;
+    expect(hbNode.parameterValues.F).toBe(12000000);
+    expect(hbNode.customVerilog).toContain('parameter integer F = 12000000');
+    expect(hbNode.customVerilog).toContain('input  wire [31:0] T');
+    expect(hbNode.customVerilog).toContain('output wire [31:0] n');
+    expect(busReport.project.nodes.find((n) => n.id === 'led0')!.titleOverride).toContain('LED0');
+  });
+
+  it('rejects dragging two blocks below minimum corridor spacing based on net count and allows pulling cramped blocks apart', () => {
+    expect(computeMinCorridorGap(0)).toBe(60);
+    expect(computeMinCorridorGap(1)).toBe(80);
+    expect(computeMinCorridorGap(3)).toBe(120);
+    expect(computeMinCorridorGap(6)).toBe(180);
+
+    const others = [
+      { id: 'clk', x1: 40, y1: 300, x2: 340, y2: 440, label: 'clk_25m' },
+      { id: 'not0', x1: 2240, y1: 300, x2: 2540, y2: 440, label: 'u_not' },
+      { id: 'hb0', x1: 920, y1: 520, x2: 1220, y2: 660, label: 'Heartbeat' },
+    ];
+    const wires = [
+      { sourceNodeId: 'clk', sourcePortId: 'out', targetNodeId: 'dff0', targetPortId: 'clk' },
+      { sourceNodeId: 'clk', sourcePortId: 'out', targetNodeId: 'hb0', targetPortId: 'clk' },
+      { sourceNodeId: 'not0', sourcePortId: 'q', targetNodeId: 'dff0', targetPortId: 'd' },
+      { sourceNodeId: 'hb0', sourcePortId: 'out', targetNodeId: 'dff0', targetPortId: 'load' },
+    ];
+
+    // Trying to push dff0 from x=460 -> x=440 (gap 100 < 120 for 3 distinct nets) MUST be rejected and clamped at 460
+    const blocked = constrainDraggedNodePosition('dff0', 440, 300, 460, 300, 300, 140, others, wires);
+    expect(blocked.blocked).toBe(true);
+    expect(blocked.x).toBe(460);
+    expect(blocked.violation?.netCount).toBe(3);
+    expect(blocked.violation?.requiredGap).toBe(120);
+
+    // Pulling dff0 right to x=500 is always allowed
+    const allowedAway = constrainDraggedNodePosition('dff0', 500, 300, 460, 300, 300, 140, others, wires);
+    expect(allowedAway.blocked).toBe(false);
+    expect(allowedAway.x).toBe(500);
+
+    // Starting from an already-cramped state (x=440), dragging closer (420) is blocked while pulling apart (460) is allowed
+    const crampedCloser = constrainDraggedNodePosition('dff0', 420, 300, 440, 300, 300, 140, others, wires);
+    expect(crampedCloser.blocked).toBe(true);
+    expect(crampedCloser.x).toBe(440);
+    const crampedApart = constrainDraggedNodePosition('dff0', 460, 300, 440, 300, 300, 140, others, wires);
+    expect(crampedApart.blocked).toBe(false);
+    expect(crampedApart.x).toBe(460);
+
+    // Unconnected facing blocks still preserve minimum 60px gap so pin glyphs never overlap
+    const unconnected = constrainDraggedNodePosition('b2', 360, 300, 440, 300, 300, 140, [others[0]], []);
+    expect(unconnected.blocked).toBe(true);
+    expect(unconnected.x).toBe(400);
+    expect(unconnected.violation?.requiredGap).toBe(60);
+  });
 });
-
-
-

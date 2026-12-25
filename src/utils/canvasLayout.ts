@@ -1,4 +1,11 @@
 import { CanvasNode, CanvasWire } from '../types/fpga';
+import {
+  SCHEMATIC_COL_STEP,
+  SCHEMATIC_GRID_SIZE,
+  SCHEMATIC_NODE_WIDTH,
+  SCHEMATIC_PORT_STUB_LEN,
+  snapToSchematicGrid,
+} from './wireRouter';
 
 const CONNECTOR_SOURCE_PRIORITY = new Set([
   'board_colorlight_5a75e',
@@ -7,7 +14,20 @@ const CONNECTOR_SOURCE_PRIORITY = new Set([
   'ice_constant',
 ]);
 
-const GLOBAL_FANOUT_PORT_REGEX = /^(clk|clock|clk_in|clk_25m|clk_50m|rst|rst_n|reset|resetn|load|tic|en|ce)$/i;
+const PRIMARY_CLOCK_BLOCKS = new Set([
+  'board_colorlight_5a75e',
+  'ecppll',
+  'ice_input_pin',
+]);
+
+const OUTPUT_SINK_BLOCKS = new Set([
+  'ice_output_pin',
+  'j20_outputs',
+  'hub75_j1_output',
+]);
+
+const GLOBAL_FANOUT_PORT_REGEX = /^(clk|clka|clkb|clock|clk_in|clk_25m|clk_50m|rst|rst_n|reset|resetn|load|tic|en|ce)$/i;
+const CLOCK_PORT_REGEX = /^(clk|clka|clkb|clock|clk_in|clk_25m|clk_50m|clki|clkop|clkos|pix_clk)$/i;
 
 function isControlFanoutEdge(wire: CanvasWire, sourceOutDegree: Map<string, number>): boolean {
   const outDeg = sourceOutDegree.get(wire.sourceNodeId) || 0;
@@ -20,15 +40,28 @@ function isControlFanoutEdge(wire: CanvasWire, sourceOutDegree: Map<string, numb
   return false;
 }
 
+function isClockFanoutEdge(wire: CanvasWire): boolean {
+  return CLOCK_PORT_REGEX.test(wire.targetPortId) || CLOCK_PORT_REGEX.test(wire.sourcePortId);
+}
+
 function compareNatural(a: string, b: string): number {
   return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 }
 
+/**
+ * Vivado IP Integrator-style "Regenerate Layout":
+ * - Strictly left-to-right topological layering (NO arbitrary band/row folding!)
+ * - Three symmetric horizontal lanes aligned on exact 20px grid lines:
+ *     Top lane    : leaf output sinks (e.g. LED0..LED3, J20_OUT)
+ *     Spine lane  : primary clock/source & main left-to-right dataflow chain/ring
+ *     Bottom lane : support/control generators, constants, and auxiliary inputs (e.g. CONST -> Heartbeat, J19_IN)
+ * - Adaptive 20px-snapped corridor spacing proportional to actual net density between adjacent columns.
+ */
 export function computeCompactTidyLayout(
   nodes: CanvasNode[],
   wires: CanvasWire[],
   getNodeHeightFn: (node: CanvasNode) => number,
-  nodeWidth = 296
+  nodeWidth = SCHEMATIC_NODE_WIDTH
 ): CanvasNode[] {
   if (nodes.length === 0) return nodes;
 
@@ -44,15 +77,19 @@ export function computeCompactTidyLayout(
     sourceOutDegree.set(w.sourceNodeId, (sourceOutDegree.get(w.sourceNodeId) || 0) + 1);
   }
 
-  // Separate primary dataflow edges from global clock/reset/load fanouts so DFS enters
-  // sequential rings/chains at their natural head instead of jumping into the middle via clk fanout.
+  // Separate primary dataflow edges from global clock/reset/load fanout edges
   const outDataEdges = new Map<string, CanvasWire[]>();
+  const inDataEdges = new Map<string, CanvasWire[]>();
   const outCtrlEdges = new Map<string, CanvasWire[]>();
+  const inCtrlEdges = new Map<string, CanvasWire[]>();
   const inDegree = new Map<string, number>();
   const dataInDegree = new Map<string, number>();
+
   nodes.forEach((n) => {
     outDataEdges.set(n.id, []);
+    inDataEdges.set(n.id, []);
     outCtrlEdges.set(n.id, []);
+    inCtrlEdges.set(n.id, []);
     inDegree.set(n.id, 0);
     dataInDegree.set(n.id, 0);
   });
@@ -61,13 +98,15 @@ export function computeCompactTidyLayout(
     inDegree.set(w.targetNodeId, (inDegree.get(w.targetNodeId) || 0) + 1);
     if (isControlFanoutEdge(w, sourceOutDegree)) {
       outCtrlEdges.get(w.sourceNodeId)!.push(w);
+      inCtrlEdges.get(w.targetNodeId)!.push(w);
     } else {
       outDataEdges.get(w.sourceNodeId)!.push(w);
+      inDataEdges.get(w.targetNodeId)!.push(w);
       dataInDegree.set(w.targetNodeId, (dataInDegree.get(w.targetNodeId) || 0) + 1);
     }
   }
 
-  // Sort outgoing edges to preserve forward spatial flow (x >= source.x first, then natural name/id order).
+  // Sort outgoing edges to preserve forward spatial flow & natural numbering
   const sortOutgoing = (srcId: string, list: CanvasWire[]) => {
     const src = nodeMap.get(srcId)!;
     list.sort((wa, wb) => {
@@ -86,9 +125,7 @@ export function computeCompactTidyLayout(
     sortOutgoing(n.id, outCtrlEdges.get(n.id)!);
   }
 
-  // 1. Cycle-safe DFS back-edge detection:
-  //    Pass 1 traverses pure dataflow edges from true sources (or leftmost/earliest ring heads),
-  //    preventing clock fanouts from breaking a shift-register/DFF ring in the wrong place.
+  // 1. Cycle-safe DFS strictly on primary dataflow edges so sequential rings break cleanly at the feedback wire
   const startOrder = [...nodes].sort((a, b) => {
     const aIn = inDegree.get(a.id) || 0;
     const bIn = inDegree.get(b.id) || 0;
@@ -103,8 +140,6 @@ export function computeCompactTidyLayout(
     return compareNatural(a.instanceName || a.id, b.instanceName || b.id);
   });
 
-  // For pure-cycle nodes (every node in the ring has dataInDegree >= 1), prioritize starting
-  // at nodes that have a right-to-left incoming feedback edge (e.g. dff_verilog receiving NOT.q).
   const hasIncomingBackEdge = new Set<string>();
   for (const w of validWires) {
     const src = nodeMap.get(w.sourceNodeId)!;
@@ -114,53 +149,43 @@ export function computeCompactTidyLayout(
     }
   }
 
-  const visitState = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=done
+  const visitState = new Map<string, 0 | 1 | 2>();
   nodes.forEach((n) => visitState.set(n.id, 0));
-  const dagEdges: Array<{ source: string; target: string }> = [];
+  const dataDagEdges: Array<{ source: string; target: string }> = [];
 
   const dfsData = (u: string) => {
     visitState.set(u, 1);
-    const dataTargets = outDataEdges.get(u) || [];
-    for (const w of dataTargets) {
+    for (const w of outDataEdges.get(u) || []) {
       const v = w.targetNodeId;
       const st = visitState.get(v);
-      if (st === 1) {
-        // True data feedback loop back-edge: break here
-        continue;
-      }
-      dagEdges.push({ source: u, target: v });
-      if (st === 0) {
-        dfsData(v);
-      }
+      if (st === 1) continue; // Break true feedback cycle back-edge here
+      dataDagEdges.push({ source: u, target: v });
+      if (st === 0) dfsData(v);
     }
     visitState.set(u, 2);
   };
 
-  // Start from pure sources & data heads first
   for (const n of startOrder) {
     if ((dataInDegree.get(n.id) || 0) === 0 && visitState.get(n.id) === 0) {
       dfsData(n.id);
     }
   }
-  // Then start from feedback-loop heads (nodes receiving a right-to-left feedback wire)
-  const loopHeads = startOrder.filter((n) => hasIncomingBackEdge.has(n.id));
-  for (const n of loopHeads) {
-    if (visitState.get(n.id) === 0) {
-      dfsData(n.id);
-    }
+  for (const n of startOrder.filter((x) => hasIncomingBackEdge.has(x.id))) {
+    if (visitState.get(n.id) === 0) dfsData(n.id);
   }
-  // Finally visit any remaining nodes
   for (const n of startOrder) {
-    if (visitState.get(n.id) === 0) {
-      dfsData(n.id);
-    }
+    if (visitState.get(n.id) === 0) dfsData(n.id);
   }
 
-  // Deduplicate forward DAG edges and build reachability helper for safe control-edge inclusion
+  // Deduplicate acyclic data DAG edges
   const edgeSeen = new Set<string>();
   const uniqueDagEdges: Array<{ source: string; target: string }> = [];
-  const adj = new Map<string, string[]>();
-  nodes.forEach((n) => adj.set(n.id, []));
+  const dagOut = new Map<string, string[]>();
+  const dagIn = new Map<string, string[]>();
+  nodes.forEach((n) => {
+    dagOut.set(n.id, []);
+    dagIn.set(n.id, []);
+  });
 
   const canReach = (fromId: string, toId: string): boolean => {
     if (fromId === toId) return true;
@@ -168,7 +193,7 @@ export function computeCompactTidyLayout(
     const stack = [fromId];
     while (stack.length > 0) {
       const cur = stack.pop()!;
-      for (const nxt of adj.get(cur) || []) {
+      for (const nxt of dagOut.get(cur) || []) {
         if (nxt === toId) return true;
         if (!seen.has(nxt)) {
           seen.add(nxt);
@@ -179,29 +204,18 @@ export function computeCompactTidyLayout(
     return false;
   };
 
-  const addDagEdge = (source: string, target: string) => {
-    const key = `${source}->${target}`;
-    if (edgeSeen.has(key)) return;
-    if (canReach(target, source)) return; // Would introduce a cycle
+  for (const e of dataDagEdges) {
+    const key = `${e.source}->${e.target}`;
+    if (edgeSeen.has(key) || canReach(e.target, e.source)) continue;
     edgeSeen.add(key);
-    uniqueDagEdges.push({ source, target });
-    adj.get(source)!.push(target);
-  };
-
-  for (const e of dagEdges) {
-    addDagEdge(e.source, e.target);
-  }
-  // Now safely add clock/reset/load fanout edges that do not create cycles
-  for (const n of startOrder) {
-    for (const w of outCtrlEdges.get(n.id) || []) {
-      addDagEdge(w.sourceNodeId, w.targetNodeId);
-    }
+    uniqueDagEdges.push(e);
+    dagOut.get(e.source)!.push(e.target);
+    dagIn.get(e.target)!.push(e.source);
   }
 
-  // 2. Longest-path rank assignment strictly on acyclic uniqueDagEdges
+  // 2. Longest-path rank assignment strictly on the primary dataflow DAG
   const rank = new Map<string, number>();
   nodes.forEach((n) => rank.set(n.id, 0));
-
   for (let pass = 0; pass < nodes.length; pass++) {
     let changed = false;
     for (const e of uniqueDagEdges) {
@@ -215,104 +229,335 @@ export function computeCompactTidyLayout(
     if (!changed) break;
   }
 
-  // 3. Compact isolated leaf sources closer to their first consumer (keep primary board clock at col 0)
-  const dagOut = new Map<string, string[]>();
-  const dagIn = new Map<string, string[]>();
-  nodes.forEach((n) => {
-    dagOut.set(n.id, []);
-    dagIn.set(n.id, []);
-  });
-  for (const e of uniqueDagEdges) {
-    dagOut.get(e.source)!.push(e.target);
-    dagIn.get(e.target)!.push(e.source);
-  }
+  // 3. Identify pure primary clock/board sources and secondary control generators
+  const isSupportGenerator = new Set<string>();
+  const isPurePrimarySource = new Set<string>();
 
   for (const n of nodes) {
-    if (n.blockId === 'board_colorlight_5a75e') continue;
+    const dOut = outDataEdges.get(n.id) || [];
+    const cOut = outCtrlEdges.get(n.id) || [];
+    const dIn = inDataEdges.get(n.id) || [];
+    const cIn = inCtrlEdges.get(n.id) || [];
+    const allCtrlOut = dOut.length === 0 && cOut.length > 0;
+
+    if (allCtrlOut && dIn.length === 0 && cIn.length === 0) {
+      isPurePrimarySource.add(n.id);
+    } else if (allCtrlOut && !PRIMARY_CLOCK_BLOCKS.has(n.blockId)) {
+      isSupportGenerator.add(n.id);
+    }
+  }
+
+  // Constants / leaf sources that exclusively feed a support generator also belong in the support lane
+  const isSupportNode = new Set<string>(isSupportGenerator);
+  let expandedSupport = true;
+  while (expandedSupport) {
+    expandedSupport = false;
+    for (const n of nodes) {
+      if (isSupportNode.has(n.id) || isPurePrimarySource.has(n.id)) continue;
+      if ((inDegree.get(n.id) || 0) === 0) {
+        const dOuts = outDataEdges.get(n.id) || [];
+        const cOuts = outCtrlEdges.get(n.id) || [];
+        if (dOuts.length > 0 && cOuts.length === 0 && dOuts.every((w) => isSupportNode.has(w.targetNodeId))) {
+          isSupportNode.add(n.id);
+          expandedSupport = true;
+        }
+      }
+    }
+  }
+
+  // 4. Push non-support data components strictly to the right of any external clock source (e.g. BOARD/PLL -> CPU/xbar)
+  //    while keeping support generators (e.g. Heartbeat) tucked cleanly below the spine instead of widening the chain.
+  const dataCompId = new Map<string, number>();
+  let nextComp = 0;
+  for (const n of nodes) {
+    if (dataCompId.has(n.id)) continue;
+    const comp = nextComp++;
+    const stack = [n.id];
+    dataCompId.set(n.id, comp);
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      for (const e of [...(dagOut.get(cur) || []), ...(dagIn.get(cur) || [])]) {
+        if (!dataCompId.has(e)) {
+          dataCompId.set(e, comp);
+          stack.push(e);
+        }
+      }
+    }
+  }
+
+  for (let pass = 0; pass < nodes.length; pass++) {
+    let changed = false;
+    for (const w of validWires) {
+      if (!isControlFanoutEdge(w, sourceOutDegree)) continue;
+      const src = nodeMap.get(w.sourceNodeId)!;
+      const tgt = nodeMap.get(w.targetNodeId)!;
+      // Support generators (like Heartbeat driving DFF.load) stay below their targets rather than pushing the spine right
+      if (isSupportNode.has(src.id)) continue;
+      // Only enforce left-to-right ordering for primary clock/reset sources feeding downstream data components
+      const srcComp = dataCompId.get(src.id)!;
+      const tgtComp = dataCompId.get(tgt.id)!;
+      if (srcComp === tgtComp) continue;
+      if (isSupportNode.has(tgt.id)) continue;
+      if (!isPurePrimarySource.has(src.id) && !isClockFanoutEdge(w)) continue;
+
+      const needed = (rank.get(src.id) ?? 0) + 1;
+      const curTgt = rank.get(tgt.id) ?? 0;
+      if (curTgt < needed) {
+        const delta = needed - curTgt;
+        for (const member of nodes) {
+          if (dataCompId.get(member.id) === tgtComp) {
+            rank.set(member.id, (rank.get(member.id) ?? 0) + delta);
+          }
+        }
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Place pure primary clock sources (e.g. clk_25m) immediately left of their earliest non-support consumer
+  for (const id of isPurePrimarySource) {
+    const consumers = (outCtrlEdges.get(id) || [])
+      .map((w) => w.targetNodeId)
+      .filter((tid) => !isSupportNode.has(tid));
+    if (consumers.length > 0) {
+      const minConsumerRank = Math.min(...consumers.map((tid) => rank.get(tid) ?? 1));
+      rank.set(id, minConsumerRank - 1);
+    }
+  }
+
+  // Compact isolated leaf data sources (like J19_IN or CONST 500) directly left of their consumer
+  for (const n of nodes) {
+    if (PRIMARY_CLOCK_BLOCKS.has(n.blockId) && isPurePrimarySource.has(n.id)) continue;
+    if (isSupportGenerator.has(n.id)) continue;
     const ins = dagIn.get(n.id) || [];
     const outs = dagOut.get(n.id) || [];
-    if (ins.length === 0 && outs.length > 0) {
+    if (ins.length === 0 && (inCtrlEdges.get(n.id) || []).length === 0 && outs.length > 0) {
       const minChildRank = Math.min(...outs.map((t) => rank.get(t) ?? 1));
-      if (minChildRank > 1) {
+      if (rank.get(n.id) !== minChildRank - 1) {
         rank.set(n.id, minChildRank - 1);
       }
     }
   }
 
-  // 4. Dense rank normalization: zero empty logical ranks (0, 1, 2, ...)
+  // For support generators with no upstream data dependency, align cleanly under their earliest consumer column
+  for (const id of isSupportGenerator) {
+    const ins = dagIn.get(id) || [];
+    const targets = (outCtrlEdges.get(id) || []).map((w) => w.targetNodeId);
+    if (targets.length === 0) continue;
+    const minTargetRank = Math.min(...targets.map((tid) => rank.get(tid) ?? 0));
+    if (ins.length === 0) {
+      rank.set(id, minTargetRank);
+    } else {
+      const minPredRank = Math.max(...ins.map((pid) => rank.get(pid) ?? 0));
+      // Keep upstream constant immediately left of the support generator, tucked cleanly under the spine
+      if (minPredRank < minTargetRank) {
+        rank.set(id, minTargetRank + 1);
+        for (const pid of ins) {
+          if (isSupportNode.has(pid) && (dagIn.get(pid) || []).length === 0) {
+            rank.set(pid, minTargetRank);
+          }
+        }
+      }
+    }
+  }
+
+  // 5. Dense rank normalization: zero empty columns (0, 1, 2, ..., totalCols - 1)
   const distinctRanks = Array.from(new Set(nodes.map((n) => rank.get(n.id) ?? 0))).sort(
     (a, b) => a - b
   );
   const denseRankMap = new Map<number, number>();
   distinctRanks.forEach((r, idx) => denseRankMap.set(r, idx));
-
+  nodes.forEach((n) => rank.set(n.id, denseRankMap.get(rank.get(n.id) ?? 0) ?? 0));
   const totalCols = distinctRanks.length;
-  // Fold overly wide schematics (e.g. 6-8+ rank chains/rings) into balanced horizontal bands
-  // instead of stretching them into a tiny ultra-wide strip.
-  const maxCols = totalCols <= 4 ? totalCols : totalCols <= 8 ? 4 : 5;
 
-  const bands = new Map<number, Map<number, CanvasNode[]>>();
+  // 6. Classify nodes into 3 symmetric horizontal lanes:
+  //    -1 (top)    : leaf output sinks (LED0..LED3, J20_OUT, etc.)
+  //     0 (spine)  : main left-to-right dataflow & clock chain
+  //    +1 (bottom) : support generators, constants, and secondary input blocks (J19_IN)
+  const colBuckets = new Map<number, CanvasNode[]>();
+  for (let c = 0; c < totalCols; c++) colBuckets.set(c, []);
   for (const n of nodes) {
-    const dr = denseRankMap.get(rank.get(n.id) ?? 0) ?? 0;
-    const bandIdx = Math.floor(dr / maxCols);
-    const colInBand = dr % maxCols;
-    if (!bands.has(bandIdx)) bands.set(bandIdx, new Map());
-    const bandCols = bands.get(bandIdx)!;
-    const arr = bandCols.get(colInBand) || [];
-    arr.push(n);
-    bandCols.set(colInBand, arr);
+    colBuckets.get(rank.get(n.id) ?? 0)!.push(n);
   }
 
-  // 5. Assign compact coordinates per band with barycenter vertical ordering and clear routing highway between bands
-  const placedCenterY = new Map<string, number>();
-  const colStep = Math.round((nodeWidth + 84) / 20) * 20; // 380px exact (84px clear wire corridor)
-  const rowGap = 36;
-  const bandGapY = 100; // Generous horizontal routing channel between wrapped bands
-  const resultMap = new Map<string, CanvasNode>();
+  const laneOf = new Map<string, -1 | 0 | 1>();
+  for (const n of nodes) {
+    if (isSupportNode.has(n.id)) {
+      laneOf.set(n.id, 1);
+      continue;
+    }
+    const dOut = outDataEdges.get(n.id) || [];
+    const cOut = outCtrlEdges.get(n.id) || [];
+    const dIn = inDataEdges.get(n.id) || [];
+    const cIn = inCtrlEdges.get(n.id) || [];
 
-  const sortedBandIndices = Array.from(bands.keys()).sort((a, b) => a - b);
-  let bandTopY = 40;
+    const isLeafSink =
+      dOut.length === 0 &&
+      cOut.length === 0 &&
+      (dIn.length > 0 || cIn.length > 0) &&
+      OUTPUT_SINK_BLOCKS.has(n.blockId);
 
-  for (const bandIdx of sortedBandIndices) {
-    const bandCols = bands.get(bandIdx)!;
-    const sortedColIndices = Array.from(bandCols.keys()).sort((a, b) => a - b);
-    let bandMaxBottom = bandTopY;
+    const isAuxInput =
+      dIn.length === 0 &&
+      cIn.length === 0 &&
+      !isPurePrimarySource.has(n.id) &&
+      n.blockId === 'j19_inputs';
 
-    for (const colIdx of sortedColIndices) {
-      const colNodes = bandCols.get(colIdx) || [];
-      colNodes.sort((a, b) => {
-        const getBary = (node: CanvasNode) => {
-          const linkedY: number[] = [];
-          for (const w of validWires) {
-            if (isControlFanoutEdge(w, sourceOutDegree)) continue;
-            if (w.targetNodeId === node.id && placedCenterY.has(w.sourceNodeId)) {
-              linkedY.push(placedCenterY.get(w.sourceNodeId)!);
-            } else if (w.sourceNodeId === node.id && placedCenterY.has(w.targetNodeId)) {
-              linkedY.push(placedCenterY.get(w.targetNodeId)!);
-            }
-          }
-          if (linkedY.length === 0) return node.y;
-          return linkedY.reduce((acc, v) => acc + v, 0) / linkedY.length;
-        };
-        const ba = getBary(a);
-        const bb = getBary(b);
-        if (Math.abs(ba - bb) > 1) return ba - bb;
+    if (isAuxInput) {
+      laneOf.set(n.id, 1);
+    } else if (isLeafSink) {
+      laneOf.set(n.id, -1);
+    } else {
+      laneOf.set(n.id, 0);
+    }
+  }
+
+  // If a column has NO spine nodes (only top sinks, e.g. final J20_OUT column), keep single sink on spine for straight wire.
+  // If a column has multiple top sinks AND a spine node (e.g. blinky col 3: J20_OUT, EBR, HUB75_J1), balance cleanly.
+  for (let c = 0; c < totalCols; c++) {
+    const colNodes = colBuckets.get(c)!;
+    const tops = colNodes.filter((n) => laneOf.get(n.id) === -1);
+    const spines = colNodes.filter((n) => laneOf.get(n.id) === 0);
+    const bots = colNodes.filter((n) => laneOf.get(n.id) === 1);
+
+    if (spines.length === 0 && tops.length === 1 && bots.length === 0) {
+      laneOf.set(tops[0].id, 0);
+    } else if (spines.length > 0 && tops.length >= 2 && bots.length === 0) {
+      // Keep HUB75 / lower peripheral symmetrically below the spine when paired with J20_OUT above
+      tops.sort((a, b) => {
+        const aHub = a.blockId === 'hub75_j1_output' ? 1 : 0;
+        const bHub = b.blockId === 'hub75_j1_output' ? 1 : 0;
+        if (aHub !== bHub) return aHub - bHub;
+        if (Math.abs(a.y - b.y) > 10) return a.y - b.y;
         return compareNatural(a.instanceName || a.id, b.instanceName || b.id);
       });
-
-      let curY = bandTopY;
-      for (const n of colNodes) {
-        const h = getNodeHeightFn(n);
-        const snappedX = Math.round((40 + colIdx * colStep) / 20) * 20;
-        const snappedY = Math.round(curY / 20) * 20;
-        placedCenterY.set(n.id, snappedY + h / 2);
-        resultMap.set(n.id, { ...n, x: snappedX, y: snappedY });
-        bandMaxBottom = Math.max(bandMaxBottom, snappedY + h);
-        curY = snappedY + h + rowGap;
+      const half = Math.ceil(tops.length / 2);
+      for (let i = half; i < tops.length; i++) {
+        laneOf.set(tops[i].id, 1);
       }
     }
+  }
 
-    bandTopY = Math.round((bandMaxBottom + bandGapY) / 20) * 20;
+  // 7. Compute clean, adaptive 20px-snapped X coordinates per column based on corridor net density
+  const colX: number[] = new Array(totalCols).fill(40);
+  const baseMinCorridorGap = SCHEMATIC_PORT_STUB_LEN * 2 + SCHEMATIC_GRID_SIZE * 4; // 120px box gap (80px tip gap = 3 clear 20px tracks)
+  const medCorridorGap = SCHEMATIC_PORT_STUB_LEN * 2 + SCHEMATIC_GRID_SIZE * 5; // 140px box gap (100px tip gap = 4 clear 20px tracks)
+  const denseCorridorGap = SCHEMATIC_COL_STEP - SCHEMATIC_NODE_WIDTH; // 180px box gap (140px tip gap = 6 clear 20px tracks)
+
+  for (let c = 0; c < totalCols - 1; c++) {
+    // Count distinct nets crossing directly between column c and column c + 1
+    const crossingNets = new Set<string>();
+    for (const w of validWires) {
+      const sr = rank.get(w.sourceNodeId) ?? 0;
+      const tr = rank.get(w.targetNodeId) ?? 0;
+      if (Math.min(sr, tr) <= c && Math.max(sr, tr) > c) {
+        crossingNets.add(`${w.sourceNodeId}:${w.sourcePortId}`);
+      }
+    }
+    const count = crossingNets.size;
+    const minRequiredGap =
+      SCHEMATIC_PORT_STUB_LEN * 2 +
+      SCHEMATIC_GRID_SIZE * 2 +
+      Math.max(0, count - 1) * SCHEMATIC_GRID_SIZE;
+    const baseRawGap =
+      nodeWidth === SCHEMATIC_NODE_WIDTH
+        ? count >= 5
+          ? denseCorridorGap
+          : count >= 3
+          ? medCorridorGap
+          : baseMinCorridorGap
+        : denseCorridorGap;
+    const rawGap = Math.max(baseRawGap, minRequiredGap);
+    const step = snapToSchematicGrid(nodeWidth + rawGap, SCHEMATIC_GRID_SIZE);
+    colX[c + 1] = snapToSchematicGrid(colX[c] + step, SCHEMATIC_GRID_SIZE);
+  }
+
+  // 8. Compute uniform symmetric lane Y baselines with generous 80px horizontal routing channels
+  const rowGap = SCHEMATIC_GRID_SIZE * 3; // 60px gap between stacked blocks inside same lane
+  const channelGapY = SCHEMATIC_GRID_SIZE * 4; // 80px (3 interior 20px horizontal tracks between lanes)
+
+  const heightOf = (n: CanvasNode) => getNodeHeightFn(n);
+  let maxTopStackH = 0;
+  let maxSpineStackH = 0;
+
+  for (let c = 0; c < totalCols; c++) {
+    const colNodes = colBuckets.get(c)!;
+    const topNodes = colNodes.filter((n) => laneOf.get(n.id) === -1);
+    const spineNodes = colNodes.filter((n) => laneOf.get(n.id) === 0);
+
+    if (topNodes.length > 0) {
+      const h = topNodes.reduce((s, n) => s + heightOf(n), 0) + (topNodes.length - 1) * rowGap;
+      maxTopStackH = Math.max(maxTopStackH, h);
+    }
+    if (spineNodes.length > 0) {
+      const h = spineNodes.reduce((s, n) => s + heightOf(n), 0) + (spineNodes.length - 1) * rowGap;
+      maxSpineStackH = Math.max(maxSpineStackH, h);
+    }
+  }
+
+  const topLaneY = 40;
+  const spineLaneY =
+    maxTopStackH > 0
+      ? snapToSchematicGrid(topLaneY + maxTopStackH + channelGapY, SCHEMATIC_GRID_SIZE)
+      : topLaneY;
+  const bottomLaneY = snapToSchematicGrid(
+    spineLaneY + maxSpineStackH + channelGapY,
+    SCHEMATIC_GRID_SIZE
+  );
+
+  // Place every node on exact 20px grid coordinates inside its column & lane
+  const resultMap = new Map<string, CanvasNode>();
+  const sortInLane = (list: CanvasNode[]) =>
+    list.sort((a, b) => {
+      if (Math.abs(a.y - b.y) > 10) return a.y - b.y;
+      return compareNatural(a.instanceName || a.id, b.instanceName || b.id);
+    });
+
+  for (let c = 0; c < totalCols; c++) {
+    const x = colX[c];
+    const colNodes = colBuckets.get(c)!;
+    const topNodes = sortInLane(colNodes.filter((n) => laneOf.get(n.id) === -1));
+    const spineNodes = sortInLane(colNodes.filter((n) => laneOf.get(n.id) === 0));
+    const bottomNodes = sortInLane(colNodes.filter((n) => laneOf.get(n.id) === 1));
+
+    // Top lane: align bottom edges cleanly right above the horizontal routing channel
+    const topTotalH =
+      topNodes.length > 0
+        ? topNodes.reduce((s, n) => s + heightOf(n), 0) + (topNodes.length - 1) * rowGap
+        : 0;
+    let curTopY =
+      maxTopStackH > 0
+        ? snapToSchematicGrid(topLaneY + (maxTopStackH - topTotalH), SCHEMATIC_GRID_SIZE)
+        : topLaneY;
+    for (const n of topNodes) {
+      const y = snapToSchematicGrid(curTopY, SCHEMATIC_GRID_SIZE);
+      resultMap.set(n.id, { ...n, x, y });
+      curTopY = y + heightOf(n) + rowGap;
+    }
+
+    // Spine lane: vertically centered cleanly around spine baseline
+    const spineTotalH =
+      spineNodes.length > 0
+        ? spineNodes.reduce((s, n) => s + heightOf(n), 0) + (spineNodes.length - 1) * rowGap
+        : 0;
+    let curSpineY = snapToSchematicGrid(
+      spineLaneY + Math.max(0, (maxSpineStackH - spineTotalH) / 2),
+      SCHEMATIC_GRID_SIZE
+    );
+    for (const n of spineNodes) {
+      const y = snapToSchematicGrid(curSpineY, SCHEMATIC_GRID_SIZE);
+      resultMap.set(n.id, { ...n, x, y });
+      curSpineY = y + heightOf(n) + rowGap;
+    }
+
+    // Bottom lane: top-aligned cleanly beneath the horizontal routing channel
+    let curBottomY = bottomLaneY;
+    for (const n of bottomNodes) {
+      const y = snapToSchematicGrid(curBottomY, SCHEMATIC_GRID_SIZE);
+      resultMap.set(n.id, { ...n, x, y });
+      curBottomY = y + heightOf(n) + rowGap;
+    }
   }
 
   return nodes.map((n) => resultMap.get(n.id) || n);

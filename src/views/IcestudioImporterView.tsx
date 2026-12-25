@@ -10,6 +10,17 @@ import {
 } from '../utils/iceParser';
 import { downloadProjectZip } from '../utils/codeGenerators';
 import { getIpBlock } from '../data/ipCatalog';
+import { HardwareSymbol } from '../components/HardwareSymbol';
+import {
+  SCHEMATIC_BODY_PAD_TOP,
+  SCHEMATIC_GRID_SIZE,
+  SCHEMATIC_HEADER_HEIGHT,
+  SCHEMATIC_NODE_WIDTH,
+  SCHEMATIC_PORT_ROW_HEIGHT,
+  SCHEMATIC_PORT_STUB_LEN,
+  getSchematicNodeHeight,
+  routeSchematicWires,
+} from '../utils/wireRouter';
 
 interface IcestudioImporterViewProps {
   onImportProject: (project: FpgaProject) => void;
@@ -59,14 +70,19 @@ export const IcestudioImporterView: React.FC<IcestudioImporterViewProps> = ({
   );
   const previewProject = report.project;
 
-  // Compute dynamic SVG bounding box from REAL parsed/imported schematic nodes & wires
+  // Compute dynamic SVG bounding box from REAL parsed/imported schematic nodes & grid-locked orthogonal wires
   const svgScene = useMemo(() => {
     const nodes = previewProject.nodes;
     if (nodes.length === 0) {
-      return { viewBox: '0 0 640 240', boxes: [], lines: [] };
+      return {
+        viewBox: '0 0 640 240',
+        gridRect: { x: 0, y: 0, w: 640, h: 240 },
+        boxes: [],
+        lines: [],
+        junctions: [],
+      };
     }
-    const cardW = 240;
-    const cardH = 74;
+    const cardW = SCHEMATIC_NODE_WIDTH;
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -76,57 +92,101 @@ export const IcestudioImporterView: React.FC<IcestudioImporterViewProps> = ({
       const def = getIpBlock(n.blockId);
       const theme = n.colorThemeOverride || def?.colorTheme || 'orange';
       const colors = PREVIEW_NODE_FILL[theme] || PREVIEW_NODE_FILL.orange;
-      minX = Math.min(minX, n.x);
+      const ports = n.portsOverride && n.portsOverride.length > 0 ? n.portsOverride : def?.ports || [];
+      const ins = ports.filter((p) => p.direction === 'input');
+      const outs = ports.filter((p) => p.direction !== 'input');
+      const h = getSchematicNodeHeight(ins.length, outs.length);
+      minX = Math.min(minX, n.x - SCHEMATIC_PORT_STUB_LEN);
       minY = Math.min(minY, n.y);
-      maxX = Math.max(maxX, n.x + cardW);
-      maxY = Math.max(maxY, n.y + cardH);
+      maxX = Math.max(maxX, n.x + cardW + SCHEMATIC_PORT_STUB_LEN);
+      maxY = Math.max(maxY, n.y + h);
       return {
         id: n.id,
         x: n.x,
         y: n.y,
         w: cardW,
-        h: cardH,
-        title: (n.titleOverride || def?.title || n.instanceName).slice(0, 22),
-        sub: n.instanceName.slice(0, 24),
+        h,
+        title: (n.titleOverride || def?.title || n.instanceName).slice(0, 26),
+        sub: n.instanceName.slice(0, 28),
+        symbolKey: n.symbolKeyOverride || def?.symbolKey || 'chip_logic',
+        ins,
+        outs,
         colors,
       };
     });
 
     const boxMap = new Map(boxes.map((b) => [b.id, b]));
-    const globalBottomY = boxes.reduce((m, b) => Math.max(m, b.y + b.h), 0);
-    let feedbackLane = 0;
-    const lines = previewProject.wires
+    const rects = boxes.map((b) => ({ id: b.id, x1: b.x, y1: b.y, x2: b.x + b.w, y2: b.y + b.h }));
+    const routerInputs = previewProject.wires
       .map((w) => {
         const s = boxMap.get(w.sourceNodeId);
         const t = boxMap.get(w.targetNodeId);
         if (!s || !t) return null;
-        const x1 = s.x + s.w;
-        const y1 = s.y + s.h / 2;
-        const x2 = t.x;
-        const y2 = t.y + t.h / 2;
-        if (x2 > x1 + 18) {
-          const midX = Math.round((x1 + x2) / 2);
-          return { id: w.id, d: `M ${x1} ${y1} L ${midX} ${y1} L ${midX} ${y2} L ${x2} ${y2}` };
-        }
-        const laneY = globalBottomY + 26 + (feedbackLane++ % 4) * 14;
-        const exitX = x1 + 18;
-        const enterX = x2 - 18;
+        const si = Math.max(0, s.outs.findIndex((p) => p.id === w.sourcePortId));
+        const ti = Math.max(0, t.ins.findIndex((p) => p.id === w.targetPortId));
+        const sPort = s.outs[si];
         return {
           id: w.id,
-          d: `M ${x1} ${y1} L ${exitX} ${y1} L ${exitX} ${laneY} L ${enterX} ${laneY} L ${enterX} ${y2} L ${x2} ${y2}`,
+          netKey: `${w.sourceNodeId}:${w.sourcePortId}`,
+          sourceNodeId: w.sourceNodeId,
+          sourcePortId: w.sourcePortId,
+          targetNodeId: w.targetNodeId,
+          targetPortId: w.targetPortId,
+          p1: {
+            x: s.x + s.w + SCHEMATIC_PORT_STUB_LEN,
+            y:
+              s.y +
+              SCHEMATIC_HEADER_HEIGHT +
+              SCHEMATIC_BODY_PAD_TOP +
+              si * SCHEMATIC_PORT_ROW_HEIGHT +
+              SCHEMATIC_PORT_ROW_HEIGHT / 2,
+            direction: 'output' as const,
+          },
+          p2: {
+            x: t.x - SCHEMATIC_PORT_STUB_LEN,
+            y:
+              t.y +
+              SCHEMATIC_HEADER_HEIGHT +
+              SCHEMATIC_BODY_PAD_TOP +
+              ti * SCHEMATIC_PORT_ROW_HEIGHT +
+              SCHEMATIC_PORT_ROW_HEIGHT / 2,
+            direction: 'input' as const,
+          },
+          isBus: Boolean(sPort && sPort.width > 1),
         };
       })
-      .filter((x): x is { id: string; d: string } => Boolean(x));
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
-    const pad = 36;
-    const vbX = Math.floor(minX - pad);
-    const vbY = Math.floor(minY - pad);
-    const vbW = Math.max(400, Math.ceil(maxX - minX + pad * 2));
-    const vbH = Math.max(220, Math.ceil(Math.max(maxY, globalBottomY + 48) - minY + pad * 2));
+    const routed = routeSchematicWires(routerInputs, rects, { autoRoute: true });
+    const busById = new Map(routerInputs.map((r) => [r.id, r.isBus]));
+    const lines = routed.wires.map((rw) => ({
+      id: rw.id,
+      d: rw.d,
+      isBus: Boolean(busById.get(rw.id)),
+    }));
+
+    for (const rw of routed.wires) {
+      for (const [px, py] of rw.pts) {
+        minX = Math.min(minX, px);
+        minY = Math.min(minY, py);
+        maxX = Math.max(maxX, px);
+        maxY = Math.max(maxY, py);
+      }
+    }
+
+    const g = SCHEMATIC_GRID_SIZE;
+    const vbX = Math.floor((minX - 60) / g) * g;
+    const vbY = Math.floor((minY - 60) / g) * g;
+    const vbMaxX = Math.ceil((maxX + 60) / g) * g;
+    const vbMaxY = Math.ceil((maxY + 60) / g) * g;
+    const vbW = Math.max(480, vbMaxX - vbX);
+    const vbH = Math.max(240, vbMaxY - vbY);
     return {
       viewBox: `${vbX} ${vbY} ${vbW} ${vbH}`,
+      gridRect: { x: vbX, y: vbY, w: vbW, h: vbH },
       boxes,
       lines,
+      junctions: routed.junctions,
     };
   }, [previewProject.nodes, previewProject.wires]);
 
@@ -298,17 +358,68 @@ export const IcestudioImporterView: React.FC<IcestudioImporterViewProps> = ({
               </span>
             </div>
 
-            {/* Dynamic Live Topology SVG rendered from actual previewProject.nodes & wires */}
-            <div className="rounded-md border border-[#E2E8F0] engineering-grid p-3 h-[250px] flex items-center justify-center overflow-hidden">
+            {/* Dynamic Live Topology SVG rendered with world-aligned 20px grid, grid-locked wires, pin stubs & HardwareSymbols */}
+            <div className="rounded-md border border-[#E2E8F0] bg-white p-2 h-[250px] flex items-center justify-center overflow-hidden">
               <svg viewBox={svgScene.viewBox} className="w-full h-full">
+                <defs>
+                  <pattern
+                    id="ice-preview-grid-minor"
+                    width={SCHEMATIC_GRID_SIZE}
+                    height={SCHEMATIC_GRID_SIZE}
+                    patternUnits="userSpaceOnUse"
+                  >
+                    <path
+                      d={`M ${SCHEMATIC_GRID_SIZE} 0 L 0 0 0 ${SCHEMATIC_GRID_SIZE}`}
+                      fill="none"
+                      stroke="rgba(0, 151, 157, 0.14)"
+                      strokeWidth="1"
+                    />
+                  </pattern>
+                  <pattern
+                    id="ice-preview-grid-major"
+                    width={SCHEMATIC_GRID_SIZE * 5}
+                    height={SCHEMATIC_GRID_SIZE * 5}
+                    patternUnits="userSpaceOnUse"
+                  >
+                    <rect
+                      width={SCHEMATIC_GRID_SIZE * 5}
+                      height={SCHEMATIC_GRID_SIZE * 5}
+                      fill="url(#ice-preview-grid-minor)"
+                    />
+                    <path
+                      d={`M ${SCHEMATIC_GRID_SIZE * 5} 0 L 0 0 0 ${SCHEMATIC_GRID_SIZE * 5}`}
+                      fill="none"
+                      stroke="rgba(100, 116, 139, 0.24)"
+                      strokeWidth="1.2"
+                    />
+                  </pattern>
+                </defs>
+                <rect
+                  x={svgScene.gridRect.x}
+                  y={svgScene.gridRect.y}
+                  width={svgScene.gridRect.w}
+                  height={svgScene.gridRect.h}
+                  fill="url(#ice-preview-grid-major)"
+                />
                 {svgScene.lines.map((line) => (
                   <path
                     key={line.id}
                     d={line.d}
                     fill="none"
-                    stroke="#334155"
-                    strokeWidth="2.2"
-                    strokeLinejoin="round"
+                    stroke={line.isBus ? '#3b5998' : '#1e293b'}
+                    strokeWidth={line.isBus ? '4' : '2.2'}
+                    strokeLinecap="square"
+                    strokeLinejoin="miter"
+                  />
+                ))}
+                {svgScene.junctions.map((j, idx) => (
+                  <rect
+                    key={`${j.netKey}-${idx}`}
+                    x={j.x - 4}
+                    y={j.y - 4}
+                    width={8}
+                    height={8}
+                    fill="#1e293b"
                   />
                 ))}
                 {svgScene.boxes.map((box) => (
@@ -321,27 +432,131 @@ export const IcestudioImporterView: React.FC<IcestudioImporterViewProps> = ({
                       rx={6}
                       fill={box.colors.fill}
                       stroke={box.colors.stroke}
+                      strokeWidth="2"
+                    />
+                    <line
+                      x1={box.x}
+                      y1={box.y + SCHEMATIC_HEADER_HEIGHT}
+                      x2={box.x + box.w}
+                      y2={box.y + SCHEMATIC_HEADER_HEIGHT}
+                      stroke="rgba(0,0,0,0.16)"
                       strokeWidth="1.5"
                     />
                     <text
-                      x={box.x + 12}
-                      y={box.y + 28}
+                      x={box.x + 14}
+                      y={box.y + 19}
                       fill={box.colors.text}
-                      fontSize="13"
+                      fontSize="13.5"
                       fontWeight="700"
                     >
                       {box.title}
                     </text>
                     <text
-                      x={box.x + 12}
-                      y={box.y + 50}
+                      x={box.x + 14}
+                      y={box.y + 33}
                       fill={box.colors.text}
-                      opacity="0.85"
-                      fontSize="11"
+                      opacity="0.82"
+                      fontSize="10.5"
                       fontFamily="JetBrains Mono, monospace"
                     >
                       {box.sub}
                     </text>
+                    <foreignObject
+                      x={box.x + box.w / 2 - 22}
+                      y={box.y + SCHEMATIC_HEADER_HEIGHT + (box.h - SCHEMATIC_HEADER_HEIGHT) / 2 - 22}
+                      width={44}
+                      height={44}
+                    >
+                      <div className="w-full h-full flex items-center justify-center rounded-lg border border-black/10 bg-black/10">
+                        <HardwareSymbol symbolKey={box.symbolKey} stroke={box.colors.text} className="w-8 h-8" />
+                      </div>
+                    </foreignObject>
+                    {/* Left Input Stubs & Grid-Snapped Pin Anchors */}
+                    {box.ins.map((p, idx) => {
+                      const py =
+                        box.y +
+                        SCHEMATIC_HEADER_HEIGHT +
+                        SCHEMATIC_BODY_PAD_TOP +
+                        idx * SCHEMATIC_PORT_ROW_HEIGHT +
+                        SCHEMATIC_PORT_ROW_HEIGHT / 2;
+                      const isBus = p.width > 1;
+                      const pinColor = isBus ? '#3b5998' : '#1e293b';
+                      return (
+                        <g key={`in-${p.id}`}>
+                          <line
+                            x1={box.x - SCHEMATIC_PORT_STUB_LEN}
+                            y1={py}
+                            x2={box.x}
+                            y2={py}
+                            stroke={pinColor}
+                            strokeWidth={isBus ? 3 : 2}
+                          />
+                          {isBus ? (
+                            <rect
+                              x={box.x - SCHEMATIC_PORT_STUB_LEN - 4}
+                              y={py - 4}
+                              width={8}
+                              height={8}
+                              fill="#FFFFFF"
+                              stroke={pinColor}
+                              strokeWidth="1.8"
+                            />
+                          ) : (
+                            <circle
+                              cx={box.x - SCHEMATIC_PORT_STUB_LEN}
+                              cy={py}
+                              r={4}
+                              fill="#FFFFFF"
+                              stroke={pinColor}
+                              strokeWidth="1.8"
+                            />
+                          )}
+                        </g>
+                      );
+                    })}
+                    {/* Right Output Stubs & Grid-Snapped Pin Anchors */}
+                    {box.outs.map((p, idx) => {
+                      const py =
+                        box.y +
+                        SCHEMATIC_HEADER_HEIGHT +
+                        SCHEMATIC_BODY_PAD_TOP +
+                        idx * SCHEMATIC_PORT_ROW_HEIGHT +
+                        SCHEMATIC_PORT_ROW_HEIGHT / 2;
+                      const isBus = p.width > 1;
+                      const pinColor = isBus ? '#3b5998' : '#1e293b';
+                      return (
+                        <g key={`out-${p.id}`}>
+                          <line
+                            x1={box.x + box.w}
+                            y1={py}
+                            x2={box.x + box.w + SCHEMATIC_PORT_STUB_LEN}
+                            y2={py}
+                            stroke={pinColor}
+                            strokeWidth={isBus ? 3 : 2}
+                          />
+                          {isBus ? (
+                            <rect
+                              x={box.x + box.w + SCHEMATIC_PORT_STUB_LEN - 4}
+                              y={py - 4}
+                              width={8}
+                              height={8}
+                              fill="#FFFFFF"
+                              stroke={pinColor}
+                              strokeWidth="1.8"
+                            />
+                          ) : (
+                            <circle
+                              cx={box.x + box.w + SCHEMATIC_PORT_STUB_LEN}
+                              cy={py}
+                              r={4}
+                              fill="#FFFFFF"
+                              stroke={pinColor}
+                              strokeWidth="1.8"
+                            />
+                          )}
+                        </g>
+                      );
+                    })}
                   </g>
                 ))}
               </svg>
