@@ -39,6 +39,7 @@ import {
 } from './utils/codeGenerators';
 import { BridgeDonePayload, connectLocalBridge } from './utils/localBridge';
 import { solveEcp5Pll } from './utils/pllSolver';
+import { ensurePinForAddedNode, syncCanvasNodesFromPins } from './utils/pinSync';
 import { verifyProjectPreflight } from './utils/rtlVerifier';
 import { parseToolchainLogs } from './utils/verilogParser';
 import { BridgeModal } from './components/BridgeModal';
@@ -185,7 +186,12 @@ export default function App() {
   const [detecting, setDetecting] = useState(false);
   const [detectResult, setDetectResult] = useState<JtagDetectResult | null>(null);
 
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'dirty' | 'error'>('saved');
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+
   const wsRef = useRef<WebSocket | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const lastSavedSigsRef = useRef<Map<string, string>>(new Map());
   const bridgeLogsBufferRef = useRef<{
     yosys: string[];
     nextpnr: string[];
@@ -244,16 +250,21 @@ export default function App() {
             activeProjectId?: string;
           };
           if (Array.isArray(projData.projects) && projData.projects.length > 0) {
-            setProjects(projData.projects);
+            const syncedProjects = projData.projects.map((p) => syncCanvasNodesFromPins(p));
+            for (const sp of syncedProjects) {
+              lastSavedSigsRef.current.set(sp.id, JSON.stringify(sp));
+            }
+            setProjects(syncedProjects);
             const targetActive =
               projData.activeProjectId &&
-              projData.projects.some((p) => p.id === projData.activeProjectId)
+              syncedProjects.some((p) => p.id === projData.activeProjectId)
                 ? projData.activeProjectId
-                : projData.projects[0].id;
+                : syncedProjects[0].id;
             setActiveProjectId(targetActive);
-            const activeObj = projData.projects.find((p) => p.id === targetActive) || projData.projects[0];
+            setSaveStatus('saved');
+            const activeObj = syncedProjects.find((p) => p.id === targetActive) || syncedProjects[0];
             setConsoleMsg(
-              `SQLite workspace loaded (${projData.projects.length} projects). Active: ${activeObj.filename}.`
+              `SQLite workspace loaded (${syncedProjects.length} projects). Active: ${activeObj.filename}.`
             );
           }
         }
@@ -305,29 +316,71 @@ export default function App() {
     }).catch(() => {});
   }, [dbHydrated, activeProject?.id, refreshBuildJobs]);
 
+  const persistProjectToDb = useCallback(async (projectSnapshot: FpgaProject): Promise<boolean> => {
+    const serialized = JSON.stringify(projectSnapshot);
+    setSaveStatus('saving');
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectSnapshot.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: serialized,
+      });
+      if (!res.ok) {
+        setSaveStatus('error');
+        return false;
+      }
+      lastSavedSigsRef.current.set(projectSnapshot.id, serialized);
+      setLastSavedAt(
+        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      );
+      setSaveStatus('saved');
+      return true;
+    } catch {
+      setSaveStatus('error');
+      return false;
+    }
+  }, []);
+
+  const handleSaveProjectNow = useCallback(async (): Promise<boolean> => {
+    if (!activeProject) return false;
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const ok = await persistProjectToDb(activeProject);
+    if (ok) {
+      setConsoleMsg(`Saved ${activeProject.filename} to SQLite workspace.`);
+    } else {
+      setConsoleMsg(`Failed to save ${activeProject.filename}. Please retry.`);
+    }
+    return ok;
+  }, [activeProject, persistProjectToDb]);
+
   // Debounced auto-save active project mutations to SQLite
-  const saveTimerRef = useRef<number | null>(null);
-  const lastSavedSigRef = useRef<string>('');
   useEffect(() => {
     if (!dbHydrated || !activeProject) return;
     const serialized = JSON.stringify(activeProject);
-    if (serialized === lastSavedSigRef.current) return;
+    const savedSig = lastSavedSigsRef.current.get(activeProject.id);
+    if (serialized === savedSig) {
+      setSaveStatus((prev) => (prev === 'saving' ? prev : 'saved'));
+      return;
+    }
 
+    setSaveStatus('dirty');
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     const projectSnapshot = activeProject;
     saveTimerRef.current = window.setTimeout(() => {
-      lastSavedSigRef.current = JSON.stringify(projectSnapshot);
-      fetch(`/api/projects/${encodeURIComponent(projectSnapshot.id)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(projectSnapshot),
-      }).catch(() => {});
+      saveTimerRef.current = null;
+      void persistProjectToDb(projectSnapshot);
     }, 350);
 
     return () => {
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
     };
-  }, [dbHydrated, activeProject]);
+  }, [dbHydrated, activeProject, persistProjectToDb]);
 
   const updateProjectById = useCallback(
     (
@@ -622,7 +675,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(proj),
       });
-      lastSavedSigRef.current = JSON.stringify(proj);
+      lastSavedSigsRef.current.set(proj.id, JSON.stringify(proj));
     } catch {
       // Non-fatal fallback
     }
@@ -1497,20 +1550,15 @@ export default function App() {
     });
     const count = activeProject.nodes.filter((n) => n.blockId === block.id).length + 1;
     updateActiveProject(
-      (p) => ({
-        ...p,
-        nodes: [
-          ...p.nodes,
-          {
-            id: `node_${Date.now()}`,
-            blockId: block.id,
-            instanceName: `${block.id}_${count}`,
-            x: 340 + (p.nodes.length % 4) * 60,
-            y: 140 + (p.nodes.length % 3) * 60,
-            parameterValues: paramDefaults,
-          },
-        ],
-      }),
+      (p) =>
+        ensurePinForAddedNode(p, {
+          id: `node_${Date.now()}`,
+          blockId: block.id,
+          instanceName: `${block.id}_${count}`,
+          x: 340 + (p.nodes.length % 4) * 60,
+          y: 140 + (p.nodes.length % 3) * 60,
+          parameterValues: paramDefaults,
+        }),
       `Added '${block.title}' to ${activeProject.filename} schematic.`
     );
     setActiveView('canvas');
@@ -1817,6 +1865,10 @@ export default function App() {
                 stageStates={deriveStageStates(activeProject.buildReport)}
                 runningStage={runningStage}
                 onRunStage={handleRunStage}
+                onOpenPinPlanner={() => setActiveView('pin-planner')}
+                saveStatus={saveStatus}
+                lastSavedAt={lastSavedAt}
+                onSaveNow={handleSaveProjectNow}
               />
             )}
 

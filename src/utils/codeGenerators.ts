@@ -9,6 +9,7 @@ import {
   sanitizeVerilogIdentifier,
   sanitizeVerilogModuleSource,
   sanitizeVerilogZeroWidthLiterals,
+  translateIce40PrimitivesForEcp5,
 } from './verilogParser';
 
 export const CONNECTOR_BLOCK_IDS = new Set([
@@ -256,7 +257,7 @@ export function resolveNodeModules(
       finalModName = sanitizeVerilogIdentifier(`${baseModName}_${node.instanceName}`, 'ip');
       finalCode = rewriteVerilogModuleName(finalCode, finalModName);
     }
-    finalCode = sanitizeVerilogZeroWidthLiterals(finalCode);
+    finalCode = translateIce40PrimitivesForEcp5(sanitizeVerilogZeroWidthLiterals(finalCode)).code;
     emittedNameTracker.set(finalModName, finalCode);
 
     const declaredParams = new Set(parsed.parameters.map((p) => p.name));

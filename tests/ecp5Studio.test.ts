@@ -1,3 +1,4 @@
+import fs from 'fs';
 import http from 'http';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -12,15 +13,31 @@ import { createRepository } from '../src/db/repository';
 import { FpgaProject, IpBlockDefinition } from '../src/types/fpga';
 import { buildProjectSourceBundle, generateLpfContent, generateTopVerilog } from '../src/utils/codeGenerators';
 import { verifyProjectPreflight } from '../src/utils/rtlVerifier';
+import { getAllCatalogBlocks, getIpBlock } from '../src/data/ipCatalog';
 import {
+  applyParameterValuesToVerilog,
+  detectUnmappedIce40Primitives,
+  extractParameterValuesFromVerilog,
   parseToolchainLogs,
   parseVerilogModule,
   rewriteVerilogModuleName,
   sanitizeVerilogIdentifier,
   sanitizeVerilogModuleSource,
   sanitizeVerilogZeroWidthLiterals,
+  translateIce40PrimitivesForEcp5,
 } from '../src/utils/verilogParser';
 import { SAMPLE_ICE_FILES, migrateIceToEcp5WithReport, parseIceFile } from '../src/utils/iceParser';
+import { getDefaultPinsForRevision } from '../src/data/boards';
+import {
+  ensurePinForAddedNode,
+  getLinkedPinBindingsForNode,
+  removePinsForDeletedNode,
+  resolveLiveNodeHeader,
+  switchBoardRevisionSynced,
+  syncCanvasNodesFromPins,
+  updateNodePinSynced,
+  updatePinAssignmentSynced,
+} from '../src/utils/pinSync';
 import { computeCompactTidyLayout } from '../src/utils/canvasLayout';
 import { getExpandedSubPorts, parsePortSliceId } from '../src/utils/portSlice';
 import {
@@ -1723,5 +1740,303 @@ describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
 
     const { rects, wires } = buildRouterInputsFromProject(proj);
     assertValidRouting('imported_mux_2_1 [ON]', wires, rects, true);
+  });
+});
+
+describe('Bidirectional Pin Synchronization (Board Pin Planner <-> Canvas)', () => {
+  function loadRingProject(): FpgaProject {
+    const sample = SAMPLE_ICE_FILES['03. Ring of four DFFs.ice'];
+    const parsed = parseIceFile(sample.filename, JSON.stringify(sample.json));
+    return migrateIceToEcp5WithReport(parsed, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    }).project;
+  }
+
+  it('syncs pin site edits, signal renames, buffer metadata, and PLL clock pin from Pin Planner to Canvas', () => {
+    let proj = loadRingProject();
+    const ledPin = proj.pins.find((p) => p.signalName === 'led')!;
+    expect(ledPin.physicalPin).toBe('T6');
+
+    // Change LED pin from T6 (Direct LED1) to C4 (HUB75 J1.R0 74HC245)
+    proj = updatePinAssignmentSynced(proj, ledPin.id, 'physicalPin', 'c4');
+    const updatedLedPin = proj.pins.find((p) => p.id === ledPin.id)!;
+    const ledNode = proj.nodes.find((n) => n.id === 'led-0')!;
+    expect(updatedLedPin.physicalPin).toBe('C4');
+    expect(updatedLedPin.connector).toBe('HUB75 J1');
+    expect(updatedLedPin.bufferType).toBe('Buffered (74HC245)');
+    expect(updatedLedPin.isHub75).toBe(true);
+    expect(ledNode.parameterValues.PIN).toBe('C4');
+    expect(ledNode.titleOverride).toContain('[C4]');
+    expect(resolveLiveNodeHeader(ledNode, 'Output', proj.pins)).toContain('[C4]');
+
+    // Rename signal in Pin Planner -> propagates to Canvas SIGNAL/SIGNALS/instanceName
+    proj = updatePinAssignmentSynced(proj, ledPin.id, 'signalName', 'led_main');
+    const renamedNode = proj.nodes.find((n) => n.id === 'led-0')!;
+    expect(renamedNode.parameterValues.SIGNAL).toBe('led_main');
+    expect(renamedNode.parameterValues.SIGNALS).toBe('led_main');
+    expect(renamedNode.instanceName).toBe('led_main');
+
+    // Changing clk_25m physical pin also syncs PLL clkinPin and clock block header
+    const clkPin = proj.pins.find((p) => p.id === 'pin_sysclk')!;
+    proj = updatePinAssignmentSynced(proj, clkPin.id, 'physicalPin', 'A8');
+    const clkNode = proj.nodes.find((n) => n.id === 'ice-sys-clk')!;
+    expect(proj.pllConfig.clkinPin).toBe('A8');
+    expect(clkNode.parameterValues.PIN).toBe('A8');
+    expect(clkNode.titleOverride).toContain('[A8]');
+  });
+
+  it('syncs Canvas Inspector PIN/SIGNAL edits back to Board Pin Planner, LPF, and buffer metadata', () => {
+    let proj = loadRingProject();
+    // Move led-1 from C4 (HUB75 J1) to T6 (Direct LED1) and rename to status_led from Canvas
+    proj = updateNodePinSynced(proj, 'led-1', { pin: 't6', signal: 'status_led' });
+    const node = proj.nodes.find((n) => n.id === 'led-1')!;
+    const pin = proj.pins.find((p) => p.id === 'pin_led-1_0')!;
+    expect(node.parameterValues.PIN).toBe('T6');
+    expect(node.parameterValues.SIGNAL).toBe('status_led');
+    expect(node.titleOverride).toContain('[T6]');
+    expect(pin.physicalPin).toBe('T6');
+    expect(pin.signalName).toBe('status_led');
+    expect(pin.isHub75).toBe(false);
+    expect(pin.bufferType).toBe('Direct (DATA_LED-)');
+    expect(generateLpfContent(proj)).toContain('LOCATE COMP "status_led" SITE "T6";');
+  });
+
+  it('reconciles stale drifted projects on hydration (e.g. Pin Planner C4/D4/E4/D3 vs stale Canvas T6)', () => {
+    const proj = loadRingProject();
+    const drifted: FpgaProject = {
+      ...proj,
+      pins: proj.pins.map((p) => {
+        if (p.signalName === 'led') return { ...p, physicalPin: 'C4', bufferType: 'Direct (LED1)', isHub75: false };
+        if (p.signalName === 'led_1') return { ...p, physicalPin: 'D4' };
+        if (p.signalName === 'led_2') return { ...p, physicalPin: 'E4' };
+        if (p.signalName === 'led_3') return { ...p, physicalPin: 'D3' };
+        return p;
+      }),
+    };
+    const reconciled = syncCanvasNodesFromPins(drifted);
+    expect(reconciled.nodes.find((n) => n.id === 'led-0')!.parameterValues.PIN).toBe('C4');
+    expect(reconciled.nodes.find((n) => n.id === 'led-0')!.titleOverride).toContain('[C4]');
+    expect(reconciled.nodes.find((n) => n.id === 'led-1')!.parameterValues.PIN).toBe('D4');
+    expect(reconciled.nodes.find((n) => n.id === 'led-2')!.parameterValues.PIN).toBe('E4');
+    expect(reconciled.nodes.find((n) => n.id === 'led-3')!.parameterValues.PIN).toBe('D3');
+    const fixedLedPin = reconciled.pins.find((p) => p.signalName === 'led')!;
+    expect(fixedLedPin.bufferType).toBe('Buffered (74HC245)');
+    expect(fixedLedPin.isHub75).toBe(true);
+  });
+
+  it('keeps Pin Planner synchronized when adding/deleting I/O blocks and switching PCB revision', () => {
+    let proj = loadRingProject();
+    const initPinCount = proj.pins.length;
+
+    proj = ensurePinForAddedNode(proj, {
+      id: 'new_out',
+      blockId: 'ice_output_pin',
+      instanceName: 'user_led',
+      x: 400,
+      y: 400,
+      parameterValues: { SIGNAL: 'user_led', PIN: 'F4' },
+    });
+    expect(proj.pins.length).toBe(initPinCount + 1);
+    expect(proj.pins.find((p) => p.id === 'pin_new_out_0')?.physicalPin).toBe('F4');
+
+    proj = removePinsForDeletedNode(proj, 'new_out');
+    expect(proj.pins.length).toBe(initPinCount);
+
+    // Switching v8.2 -> v7.1 remaps LED1 T6 -> P11 and HUB75 J1.R0 C4 -> F3 without losing imported signals
+    proj = switchBoardRevisionSynced(proj, 'v7.1', getDefaultPinsForRevision('v7.1'));
+    expect(proj.boardRevision).toBe('v7.1');
+    expect(proj.nodes.find((n) => n.id === 'led-0')!.parameterValues.PIN).toBe('P11');
+    expect(proj.nodes.find((n) => n.id === 'led-0')!.titleOverride).toContain('[P11]');
+    expect(proj.nodes.find((n) => n.id === 'led-1')!.parameterValues.PIN).toBe('F3');
+    expect(proj.pins.some((p) => p.signalName === 'led')).toBe(true);
+
+    // Composite board block bindings resolve live pins
+    const soc = INITIAL_PROJECTS.find((p) => p.id === 'proj-blinky-uart') || INITIAL_PROJECTS[0];
+    const boardNode = soc.nodes.find((n) => n.blockId === 'board_colorlight_5a75e');
+    if (boardNode) {
+      const bindings = getLinkedPinBindingsForNode(boardNode, soc.pins);
+      expect(bindings.find((b) => b.portId === 'clk_25m')?.pin?.physicalPin).toBe('P6');
+    }
+  });
+});
+
+describe('Verilog Parameter Synchronization', () => {
+  it('updates PrescalerN parameter N cleanly in valid Verilog-2001 and syncs direct RTL edits back', () => {
+    const def = getIpBlock('ice_prescalern')!;
+    expect(def).toBeDefined();
+
+    const v20 = applyParameterValuesToVerilog(def.verilogModule, { N: 20 }, def.parameters);
+    expect(v20).toContain('parameter integer N = 20');
+    expect(v20).not.toContain('parameter integer N = 22');
+    expect(parseVerilogModule(v20).errors).toEqual([]);
+    expect(parseVerilogModule(v20).parameters.find((p) => p.name === 'N')?.defaultValue).toBe(20);
+
+    const v28 = applyParameterValuesToVerilog(v20, { N: 28 }, def.parameters);
+    expect(v28).toContain('parameter integer N = 28');
+    expect(extractParameterValuesFromVerilog(v28, def.parameters)).toEqual({ N: 28 });
+
+    // Comments mentioning parameter must never be rewritten
+    const commented = `// parameter integer N = 99\n${def.verilogModule}`;
+    const updatedCommented = applyParameterValuesToVerilog(commented, { N: 16 }, def.parameters);
+    expect(updatedCommented).toContain('// parameter integer N = 99');
+    expect(updatedCommented).toContain('parameter integer N = 16');
+  });
+
+  it('formats boolean and string/memfile parameter values as valid Verilog literals', () => {
+    const sample = `module test_mod #(
+  parameter [0:0] INI = 1'b0,
+  parameter INIT_FILE = "",
+  parameter MODE = "FAST"
+) (input wire clk);
+endmodule`;
+    const params = [
+      { name: 'INI', type: 'boolean' as const, defaultValue: false, description: '' },
+      { name: 'INIT_FILE', type: 'memfile' as const, defaultValue: '', description: '' },
+      { name: 'MODE', type: 'string' as const, defaultValue: 'FAST', description: '' },
+    ];
+    const next = applyParameterValuesToVerilog(
+      sample,
+      { INI: true, INIT_FILE: 'boot.hex', MODE: 'SAFE' },
+      params
+    );
+    expect(next).toContain("parameter [0:0] INI = 1'b1");
+    expect(next).toContain('parameter INIT_FILE = "boot.hex"');
+    expect(next).toContain('parameter MODE = "SAFE"');
+    expect(parseVerilogModule(next).errors).toEqual([]);
+    expect(extractParameterValuesFromVerilog(next, params)).toEqual({
+      INI: true,
+      INIT_FILE: 'boot.hex',
+      MODE: 'SAFE',
+    });
+  });
+
+  it('keeps fifo_async_2kx16 DEPTH default aligned with its RTL and all catalog parameterized modules synced', () => {
+    const fifo = getIpBlock('fifo_async_2kx16')!;
+    expect(fifo.parameters.find((p) => p.name === 'DEPTH')?.defaultValue).toBe(2048);
+    expect(fifo.verilogModule).toContain('parameter integer DEPTH = 2048');
+    expect(fifo.verilogModule).toContain('localparam integer ADDR_W = $clog2(DEPTH);');
+    expect(fifo.verilogModule).toContain('reg [15:0] mem [0:DEPTH-1];');
+
+    const skipIds = new Set(['ice_input_pin', 'ice_output_pin', 'ice_constant', 'basic_info']);
+    for (const block of getAllCatalogBlocks()) {
+      if (!block.parameters?.length || skipIds.has(block.id)) continue;
+      for (const p of block.parameters) {
+        const nextVal =
+          p.type === 'number'
+            ? Number(p.defaultValue) + 7
+            : p.type === 'boolean'
+            ? !Boolean(p.defaultValue)
+            : 'SYNC_CHECK';
+        const updated = applyParameterValuesToVerilog(
+          block.verilogModule,
+          { [p.name]: nextVal },
+          block.parameters
+        );
+        expect(
+          updated,
+          `Expected ${block.id}.${p.name} to update in Verilog source`
+        ).not.toBe(block.verilogModule);
+      }
+    }
+  });
+
+  it('converts unguarded iCE40 SB_IO/SB_GB primitives and $ceil localparams cleanly for Yosys ECP5', () => {
+    const rawIcePath = 'public/assets/aistudio/Paste_December_26__2026_-_7_31PM_11f2fac0';
+    const rawIce = fs.readFileSync(rawIcePath, 'utf8');
+    const parsed = parseIceFile('05. Multiplexer 2-1.ice', rawIce);
+    const report = migrateIceToEcp5WithReport(parsed, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    });
+
+    const bundle = buildProjectSourceBundle(report.project);
+    const lpf = bundle['colorlight_5a75e.lpf'];
+    expect(lpf).toContain('IOBUF PORT "pushbutton" IO_TYPE=LVCMOS33 PULLMODE=UP;');
+
+    for (const [relPath, content] of Object.entries(bundle)) {
+      if (!relPath.endsWith('.v')) continue;
+      expect(
+        detectUnmappedIce40Primitives(content),
+        `Expected zero unmapped iCE40 primitives in ${relPath}`
+      ).toEqual([]);
+    }
+
+    const buttonTic = bundle['ip/button_tic.v'];
+    expect(buttonTic).toContain('module pull_upx1');
+    expect(buttonTic).toContain('parameter integer ON = 0');
+    expect(buttonTic).toContain('assign o = i;');
+
+    const heart = bundle['ip/simplified_heart_ms_32bits.v'];
+    expect(heart).not.toContain('$ceil(1.0e-3');
+    expect(heart).toContain('((F / 1000) * MS)');
+
+    expect(report.warnings.some((w) => w.includes('SB_IO'))).toBe(true);
+    expect(report.warnings.some((w) => w.includes('12000000') && w.includes('25000000'))).toBe(true);
+
+    const preflight = verifyProjectPreflight(report.project);
+    expect(preflight.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+    expect(preflight.passed).toBe(true);
+
+    // Ensure already-imported legacy projects with raw SB_IO in customVerilog are converted at bundle generation
+    const legacyProject: FpgaProject = {
+      ...report.project,
+      nodes: [
+        {
+          id: 'legacy_pu',
+          blockId: 'ice_module',
+          instanceName: 'legacy_pullup',
+          x: 100,
+          y: 100,
+          parameterValues: { ON: 1 },
+          customVerilog: `module legacy_pullup #(
+  parameter integer ON = 1
+) (
+  input  wire i,
+  output wire o
+);
+  SB_IO #(
+    .PIN_TYPE(6'b1010_01),
+    .PULLUP(ON)
+  ) input_pin (
+    .PACKAGE_PIN(i),
+    .D_IN_0(o),
+    .OUTPUT_ENABLE(1'b0),
+    .D_OUT_0(1'b0)
+  );
+endmodule`,
+        },
+      ],
+      wires: [],
+    };
+    const legacyBundle = buildProjectSourceBundle(legacyProject);
+    expect(detectUnmappedIce40Primitives(legacyBundle['ip/legacy_pullup.v'])).toEqual([]);
+    expect(legacyBundle['ip/legacy_pullup.v']).toContain('assign o = i;');
+
+    // Preserve SB_IO inside `ifdef __ICESTORM__ (e.g. ice_pull_up_ice40)
+    const crossArch = getIpBlock('ice_pull_up_ice40')!.verilogModule;
+    expect(translateIce40PrimitivesForEcp5(crossArch).code).toBe(crossArch);
+    expect(detectUnmappedIce40Primitives(crossArch)).toEqual([]);
+
+    // Output-only, bidir SB_IO, and SB_GB translation
+    const sbOut = translateIce40PrimitivesForEcp5(
+      `SB_IO #(.PIN_TYPE(6'b0110_01)) u_out (.PACKAGE_PIN(p), .D_OUT_0(d), .OUTPUT_ENABLE(oe));`
+    ).code;
+    expect(sbOut).toContain("assign p = (oe) ? d : 1'bz;");
+
+    const sbBidir = translateIce40PrimitivesForEcp5(
+      `SB_IO #(.PIN_TYPE(6'b1010_01)) u_io (.PACKAGE_PIN(p), .D_IN_0(din), .D_OUT_0(dout), .OUTPUT_ENABLE(oe));`
+    ).code;
+    expect(sbBidir).toContain("assign p = (oe) ? dout : 1'bz;");
+    expect(sbBidir).toContain('assign din = p;');
+
+    const sbGb = translateIce40PrimitivesForEcp5(
+      `SB_GB u_gb (.USER_SIGNAL_TO_GLOBAL_BUFFER(raw_clk), .GLOBAL_BUFFER_OUTPUT(gclk));`
+    ).code;
+    expect(sbGb).toContain('assign gclk = raw_clk;');
   });
 });

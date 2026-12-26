@@ -4,7 +4,7 @@ import { FpgaProject, IpBlockDefinition, RtlDiagnostic } from '../types/fpga';
 import { CONNECTOR_BLOCK_IDS, buildProjectSourceBundle } from './codeGenerators';
 import { solveEcp5Pll } from './pllSolver';
 import { resolvePortWithSlice } from './portSlice';
-import { parseVerilogModule } from './verilogParser';
+import { detectUnmappedIce40Primitives, parseVerilogModule } from './verilogParser';
 
 export interface PreflightVerificationResult {
   passed: boolean;
@@ -83,6 +83,19 @@ export function verifyProjectPreflight(
         severity: 'warning',
         source: node.instanceName,
         message: `INIT_FILE='${initFile}' is configured without attached .mem data; clear INIT_FILE or attach file.`,
+      });
+    }
+  }
+
+  // 1b. Verify generated RTL contains no unguarded iCE40-only primitives (e.g. SB_IO)
+  for (const [relPath, content] of Object.entries(generatedFiles)) {
+    if (!relPath.endsWith('.v')) continue;
+    const unmapped = detectUnmappedIce40Primitives(content);
+    if (unmapped.length > 0) {
+      diagnostics.push({
+        severity: 'error',
+        source: relPath,
+        message: `Unsupported iCE40 primitive(s) for Lattice ECP5 synthesis: ${unmapped.join(', ')}. Replace with ECP5-compatible RTL or LPF constraints.`,
       });
     }
   }

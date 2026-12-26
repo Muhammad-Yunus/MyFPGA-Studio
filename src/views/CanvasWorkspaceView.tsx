@@ -11,6 +11,7 @@ import {
   FileCode,
   GitBranch,
   Hand,
+  Loader2,
   Maximize,
   Maximize2,
   Minimize2,
@@ -20,6 +21,7 @@ import {
   Plus,
   Redo2,
   RotateCcw,
+  Save,
   Search,
   ShieldCheck,
   Sparkles,
@@ -47,7 +49,13 @@ import {
 import { CONNECTOR_BLOCK_IDS, generateTopVerilog, downloadTextFile } from '../utils/codeGenerators';
 import { computeCompactTidyLayout } from '../utils/canvasLayout';
 import { getExpandedSubPorts, parsePortSliceId, resolvePortWithSlice } from '../utils/portSlice';
-import { parseVerilogModule } from '../utils/verilogParser';
+import {
+  applyParameterValuesToVerilog,
+  extractParameterValuesFromVerilog,
+  formatVerilogParamLiteral,
+  parseVerilogModule,
+  sanitizeVerilogIdentifier,
+} from '../utils/verilogParser';
 import {
   CorridorSpacingViolation,
   NodeRect,
@@ -67,6 +75,16 @@ import {
 import { HardwareSymbol } from '../components/HardwareSymbol';
 import { VerilogCodeEditor } from '../components/VerilogCodeEditor';
 import { CreateIpBlockModal } from '../components/CreateIpBlockModal';
+import {
+  BOARD_PIN_BLOCK_IDS,
+  ensurePinForAddedNode,
+  getAllBoardPinChoices,
+  getLinkedPinBindingsForNode,
+  removePinsForDeletedNode,
+  resolveLiveNodeHeader,
+  updateNodePinSynced,
+  updatePinAssignmentSynced,
+} from '../utils/pinSync';
 
 interface CanvasWorkspaceViewProps {
   project: FpgaProject;
@@ -78,6 +96,10 @@ interface CanvasWorkspaceViewProps {
   stageStates?: Record<PipelineStageId, PipelineStageStatus>;
   runningStage?: PipelineStageId | null;
   onRunStage?: (stage: PipelineStageId) => void;
+  onOpenPinPlanner?: () => void;
+  saveStatus?: 'saved' | 'saving' | 'dirty' | 'error';
+  lastSavedAt?: string | null;
+  onSaveNow?: () => Promise<boolean>;
 }
 
 const NODE_WIDTH = SCHEMATIC_NODE_WIDTH;
@@ -288,6 +310,10 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   stageStates,
   runningStage = null,
   onRunStage,
+  onOpenPinPlanner,
+  saveStatus = 'saved',
+  lastSavedAt = null,
+  onSaveNow,
 }) => {
   const [zoom, setZoom] = useState(0.85);
   const [pan, setPan] = useState({ x: 24, y: 20 });
@@ -312,6 +338,61 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   const [safetyWarning, setSafetyWarning] = useState<string | null>(null);
   const [customIpModalOpen, setCustomIpModalOpen] = useState(false);
   const [customIpPrefill, setCustomIpPrefill] = useState<string | undefined>(undefined);
+  const [saveToast, setSaveToast] = useState<{ kind: 'saved' | 'error'; message: string } | null>(null);
+  const saveToastTimerRef = useRef<number | null>(null);
+  const sawEditBeforeSaveRef = useRef(false);
+
+  const showSaveToast = useCallback((kind: 'saved' | 'error', message: string) => {
+    setSaveToast({ kind, message });
+    if (saveToastTimerRef.current) window.clearTimeout(saveToastTimerRef.current);
+    saveToastTimerRef.current = window.setTimeout(() => {
+      setSaveToast(null);
+      saveToastTimerRef.current = null;
+    }, 2200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (saveToastTimerRef.current) window.clearTimeout(saveToastTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (saveStatus === 'dirty') {
+      sawEditBeforeSaveRef.current = true;
+    } else if (saveStatus === 'saved' && sawEditBeforeSaveRef.current) {
+      sawEditBeforeSaveRef.current = false;
+      showSaveToast('saved', 'All changes saved');
+    } else if (saveStatus === 'error' && sawEditBeforeSaveRef.current) {
+      sawEditBeforeSaveRef.current = false;
+      showSaveToast('error', 'Failed to save changes');
+    }
+  }, [saveStatus, showSaveToast]);
+
+  const handleSaveClick = useCallback(async () => {
+    if (!onSaveNow) {
+      showSaveToast('saved', 'Project saved');
+      return;
+    }
+    sawEditBeforeSaveRef.current = false;
+    const ok = await onSaveNow();
+    if (ok) {
+      showSaveToast('saved', `Saved ${project.filename}`);
+    } else {
+      showSaveToast('error', 'Save failed — please retry');
+    }
+  }, [onSaveNow, project.filename, showSaveToast]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleSaveClick();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleSaveClick]);
 
   const activeDockTab = controlledDockTab ?? localDockTab;
   const setDockTab = useCallback(
@@ -952,7 +1033,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       parameterValues: paramDefaults,
     };
     onUpdateProject(
-      (p) => ({ ...p, nodes: [...p.nodes, newNode] }),
+      (p) => ensurePinForAddedNode(p, newNode),
       `Added IP block '${block.title}' to canvas.`
     );
     setSelectedNodeId(newNode.id);
@@ -971,11 +1052,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   const deleteSelectedNode = (nodeId: string) => {
     pushHistorySnapshot();
     onUpdateProject(
-      (p) => ({
-        ...p,
-        nodes: p.nodes.filter((n) => n.id !== nodeId),
-        wires: p.wires.filter((w) => w.sourceNodeId !== nodeId && w.targetNodeId !== nodeId),
-      }),
+      (p) => removePinsForDeletedNode(p, nodeId),
       'Removed IP block and connected nets.'
     );
     if (selectedNodeId === nodeId) setSelectedNodeId(null);
@@ -999,6 +1076,58 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     [project.nodes, inspectedNodeId]
   );
   const inspectedNodeDef = inspectedNode ? getIpBlock(inspectedNode.blockId, customIpBlocks) : undefined;
+
+  const inspectedLiveVerilog = useMemo(() => {
+    if (!inspectedNode || !inspectedNodeDef) return '';
+    const baseSource = inspectedNode.customVerilog ?? inspectedNodeDef.verilogModule;
+    if (CONNECTOR_BLOCK_IDS.has(inspectedNodeDef.id)) return baseSource;
+    return applyParameterValuesToVerilog(
+      baseSource,
+      inspectedNode.parameterValues,
+      inspectedNodeDef.parameters
+    );
+  }, [inspectedNode, inspectedNodeDef]);
+
+  const inspectedInstPreview = useMemo(() => {
+    if (!inspectedNode || !inspectedNodeDef) return null;
+    if (CONNECTOR_BLOCK_IDS.has(inspectedNodeDef.id)) return null;
+    if (!inspectedNodeDef.parameters.length) return null;
+    const parsed = parseVerilogModule(inspectedLiveVerilog);
+    const declaredParams = new Set(parsed.parameters.map((p) => p.name));
+    const entries = inspectedNodeDef.parameters
+      .filter((p) => declaredParams.has(p.name))
+      .map((p) => {
+        const val = inspectedNode.parameterValues[p.name] ?? p.defaultValue;
+        if (p.name === 'INIT_FILE' && val === '') return null;
+        return `.${p.name}(${formatVerilogParamLiteral(val, p)})`;
+      })
+      .filter((x): x is string => Boolean(x));
+    if (!entries.length) return null;
+    const modName = parsed.moduleName || inspectedNodeDef.name;
+    const instName = sanitizeVerilogIdentifier(inspectedNode.instanceName.toLowerCase(), 'u');
+    return `${modName} #(${entries.join(', ')}) ${instName} (...);`;
+  }, [inspectedNode, inspectedNodeDef, inspectedLiveVerilog]);
+
+  const handleInspectedVerilogChange = useCallback(
+    (code: string) => {
+      if (!inspectedNode || !inspectedNodeDef) return;
+      const syncedParams = CONNECTOR_BLOCK_IDS.has(inspectedNodeDef.id)
+        ? {}
+        : extractParameterValuesFromVerilog(code, inspectedNodeDef.parameters);
+      onUpdateProject((p) => ({
+        ...p,
+        nodes: p.nodes.map((n) => {
+          if (n.id !== inspectedNode.id) return n;
+          const nextParams =
+            Object.keys(syncedParams).length > 0
+              ? { ...n.parameterValues, ...syncedParams }
+              : n.parameterValues;
+          return { ...n, customVerilog: code, parameterValues: nextParams };
+        }),
+      }));
+    },
+    [inspectedNode, inspectedNodeDef, onUpdateProject]
+  );
 
   const catalogQuickBlocks = useMemo(() => {
     const allAvailable = getAllCatalogBlocks();
@@ -1241,7 +1370,26 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   }, [routingResult.rawJunctions, routedWires, selectedNetKey, selectedWireId, selectedNodeId]);
 
   return (
-    <div className="h-full flex flex-col bg-white overflow-hidden">
+    <div className="relative h-full flex flex-col bg-white overflow-hidden">
+      {/* Subtle Non-Blocking Save Confirmation Toast */}
+      {saveToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`pointer-events-none fixed top-14 right-5 z-[60] flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium shadow-md transition-opacity ${
+            saveToast.kind === 'error'
+              ? 'border-rose-200 bg-rose-50 text-rose-800'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}
+        >
+          {saveToast.kind === 'error' ? (
+            <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+          ) : (
+            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+          )}
+          <span>{saveToast.message}</span>
+        </div>
+      )}
       {/* Canvas Sub-Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DCE0E4] bg-[#F8FAFC] px-4 py-1.5 shrink-0">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -1378,6 +1526,48 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
               {project.hub75BufferBypassed ? 'Bypassed (Direct I/O)' : 'Output-Only Guard Active'}
             </span>
           </div>
+
+          <button
+            type="button"
+            onClick={() => void handleSaveClick()}
+            disabled={saveStatus === 'saving'}
+            title={
+              saveStatus === 'saved' && lastSavedAt
+                ? `Saved at ${lastSavedAt} · Press Ctrl+S to save again`
+                : 'Save project to SQLite (Ctrl+S)'
+            }
+            className={`inline-flex items-center gap-1.5 rounded border px-3 py-1 text-xs font-medium transition-colors disabled:opacity-70 ${
+              saveStatus === 'error'
+                ? 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                : saveStatus === 'dirty'
+                ? 'border-[#00979D] bg-[#00979D] text-white hover:bg-[#007B80]'
+                : saveStatus === 'saving'
+                ? 'border-[#00979D]/40 bg-[#00979D]/10 text-[#007B80]'
+                : 'border-[#DCE0E4] bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            {saveStatus === 'saving' ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Saving...</span>
+              </>
+            ) : saveStatus === 'error' ? (
+              <>
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>Retry Save</span>
+              </>
+            ) : saveStatus === 'dirty' ? (
+              <>
+                <Save className="w-3.5 h-3.5" />
+                <span>Save</span>
+              </>
+            ) : (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Saved</span>
+              </>
+            )}
+          </button>
 
           <button
             onClick={() => setShowTopRtlModal(true)}
@@ -1596,7 +1786,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                     style={{ height: HEADER_HEIGHT - 1 }}
                   >
                     <div className="text-[12px] font-bold leading-tight truncate">
-                      {node.titleOverride || def.title}
+                      {resolveLiveNodeHeader(node, def.title, project.pins)}
                     </div>
                     <div className="flex items-center justify-between gap-2 text-[9.5px] opacity-80 leading-tight mt-0.5">
                       <span className="font-mono truncate">{node.instanceName}</span>
@@ -1695,6 +1885,13 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                             >
                               {isSubPort && <span className="opacity-55 mr-0.5">└</span>}
                               {displayLabel}
+                              {(() => {
+                                if (node.blockId !== 'j20_outputs') return null;
+                                const b = getLinkedPinBindingsForNode(node, project.pins).find((x) => x.portId === port.id);
+                                return b?.pin ? (
+                                  <span className="ml-1 opacity-75">[{b.pin.physicalPin}]</span>
+                                ) : null;
+                              })()}
                             </button>
                           </div>
                         );
@@ -1743,6 +1940,13 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                               }`}
                             >
                               {displayLabel}
+                              {(() => {
+                                if (node.blockId !== 'board_colorlight_5a75e' && node.blockId !== 'j19_inputs') return null;
+                                const b = getLinkedPinBindingsForNode(node, project.pins).find((x) => x.portId === port.id);
+                                return b?.pin ? (
+                                  <span className="ml-1 opacity-75">[{b.pin.physicalPin}]</span>
+                                ) : null;
+                              })()}
                               {isSubPort && <span className="opacity-55 ml-0.5">┘</span>}
                             </button>
                             <button
@@ -1999,12 +2203,92 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                 />
               </div>
 
+              {BOARD_PIN_BLOCK_IDS.has(inspectedNode.blockId) && (
+                <div className="rounded border border-[#00979D]/30 bg-[#00979D]/5 p-2.5 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-[#007B80]">
+                    Synced with Board Pin Planner ({project.boardRevision})
+                  </span>
+                  {onOpenPinPlanner && (
+                    <button
+                      type="button"
+                      onClick={onOpenPinPlanner}
+                      className="rounded border border-[#00979D]/40 bg-white px-2 py-0.5 text-[10.5px] font-semibold text-[#007B80] hover:bg-[#00979D]/10 whitespace-nowrap shrink-0"
+                    >
+                      Open Pin Planner
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <datalist id="ecp5-board-pin-options">
+                {getAllBoardPinChoices(project.boardRevision).map((opt) => (
+                  <option key={opt.pin} value={opt.pin}>
+                    {opt.label}
+                  </option>
+                ))}
+              </datalist>
+
+              {(inspectedNode.blockId === 'board_colorlight_5a75e' ||
+                inspectedNode.blockId === 'j19_inputs' ||
+                inspectedNode.blockId === 'j20_outputs' ||
+                inspectedNode.blockId === 'hub75_j1_output') && (
+                <div className="space-y-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    Assigned Board Pins
+                  </div>
+                  <div className="space-y-1.5">
+                    {getLinkedPinBindingsForNode(inspectedNode, project.pins).map((binding) => (
+                      <div
+                        key={binding.portId}
+                        className="flex items-center justify-between gap-2 rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-mono text-[11px] font-medium text-slate-800 truncate">
+                            {binding.label}
+                          </div>
+                          <div className="text-[10px] text-slate-500 truncate">
+                            {binding.pin ? `${binding.pin.signalName} · ${binding.pin.bufferType}` : 'Unassigned'}
+                          </div>
+                        </div>
+                        {binding.pin && inspectedNode.blockId !== 'hub75_j1_output' ? (
+                          <input
+                            type="text"
+                            list="ecp5-board-pin-options"
+                            value={binding.pin.physicalPin}
+                            onChange={(e) =>
+                              onUpdateProject((p) =>
+                                updatePinAssignmentSynced(
+                                  p,
+                                  binding.pin!.id,
+                                  'physicalPin',
+                                  e.target.value.toUpperCase()
+                                )
+                              )
+                            }
+                            className="w-16 rounded border border-[#DCE0E4] bg-white px-1.5 py-0.5 text-center font-mono text-[11.5px] font-semibold text-slate-900 focus:border-[#00979D] focus:outline-none"
+                          />
+                        ) : (
+                          <span className="font-mono text-[11px] font-semibold text-slate-700">
+                            {binding.pin ? binding.pin.physicalPin : '—'}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {inspectedNodeDef.parameters.length > 0 && (
                 <div className="space-y-2.5">
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                     Verilog Parameters
                   </div>
                   {inspectedNodeDef.parameters.map((param) => {
+                    const isIoPinBlock =
+                      inspectedNode.blockId === 'ice_input_pin' ||
+                      inspectedNode.blockId === 'ice_output_pin';
+                    const isSyncedPinParam = isIoPinBlock && param.name === 'PIN';
+                    const isSyncedSigParam = isIoPinBlock && param.name === 'SIGNAL';
                     const curVal =
                       inspectedNode.parameterValues[param.name] ?? param.defaultValue;
                     return (
@@ -2013,7 +2297,9 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                           <span className="font-mono text-[11.5px] font-medium text-slate-800">
                             {param.name}
                           </span>
-                          <span className="text-[10px] text-slate-400">{param.type}</span>
+                          <span className="text-[10px] text-slate-400">
+                            {isSyncedPinParam ? 'synced pin' : param.type}
+                          </span>
                         </div>
                         {param.type === 'boolean' ? (
                           <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
@@ -2024,17 +2310,25 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                                 const checked = e.target.checked;
                                 onUpdateProject((p) => ({
                                   ...p,
-                                  nodes: p.nodes.map((n) =>
-                                    n.id === inspectedNode.id
-                                      ? {
-                                          ...n,
-                                          parameterValues: {
-                                            ...n.parameterValues,
-                                            [param.name]: checked,
-                                          },
-                                        }
-                                      : n
-                                  ),
+                                  nodes: p.nodes.map((n) => {
+                                    if (n.id !== inspectedNode.id) return n;
+                                    const nextParams = {
+                                      ...n.parameterValues,
+                                      [param.name]: checked,
+                                    };
+                                    return {
+                                      ...n,
+                                      parameterValues: nextParams,
+                                      customVerilog:
+                                        n.customVerilog !== undefined
+                                          ? applyParameterValuesToVerilog(
+                                              n.customVerilog,
+                                              nextParams,
+                                              inspectedNodeDef.parameters
+                                            )
+                                          : undefined,
+                                    };
+                                  }),
                                 }));
                               }}
                               className="accent-[#00979D]"
@@ -2048,14 +2342,22 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                               const val = e.target.value;
                               onUpdateProject((p) => ({
                                 ...p,
-                                nodes: p.nodes.map((n) =>
-                                  n.id === inspectedNode.id
-                                    ? {
-                                        ...n,
-                                        parameterValues: { ...n.parameterValues, [param.name]: val },
-                                      }
-                                    : n
-                                ),
+                                nodes: p.nodes.map((n) => {
+                                  if (n.id !== inspectedNode.id) return n;
+                                  const nextParams = { ...n.parameterValues, [param.name]: val };
+                                  return {
+                                    ...n,
+                                    parameterValues: nextParams,
+                                    customVerilog:
+                                      n.customVerilog !== undefined
+                                        ? applyParameterValuesToVerilog(
+                                            n.customVerilog,
+                                            nextParams,
+                                            inspectedNodeDef.parameters
+                                          )
+                                        : undefined,
+                                  };
+                                }),
                               }));
                             }}
                             className="w-full rounded border border-[#DCE0E4] bg-white px-2 py-1 font-mono text-xs"
@@ -2069,23 +2371,46 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                         ) : (
                           <input
                             type={param.type === 'number' ? 'number' : 'text'}
+                            list={isSyncedPinParam ? 'ecp5-board-pin-options' : undefined}
                             value={String(curVal)}
                             onChange={(e) => {
                               const val =
-                                param.type === 'number' ? Number(e.target.value) : e.target.value;
-                              onUpdateProject((p) => ({
-                                ...p,
-                                nodes: p.nodes.map((n) =>
-                                  n.id === inspectedNode.id
-                                    ? {
-                                        ...n,
-                                        parameterValues: { ...n.parameterValues, [param.name]: val },
-                                      }
-                                    : n
-                                ),
-                              }));
+                                param.type === 'number'
+                                  ? Number(e.target.value)
+                                  : isSyncedPinParam
+                                  ? e.target.value.toUpperCase()
+                                  : e.target.value;
+                              if (isSyncedPinParam) {
+                                onUpdateProject((p) =>
+                                  updateNodePinSynced(p, inspectedNode.id, { pin: String(val) })
+                                );
+                              } else if (isSyncedSigParam) {
+                                onUpdateProject((p) =>
+                                  updateNodePinSynced(p, inspectedNode.id, { signal: String(val) })
+                                );
+                              } else {
+                                onUpdateProject((p) => ({
+                                  ...p,
+                                  nodes: p.nodes.map((n) => {
+                                    if (n.id !== inspectedNode.id) return n;
+                                    const nextParams = { ...n.parameterValues, [param.name]: val };
+                                    return {
+                                      ...n,
+                                      parameterValues: nextParams,
+                                      customVerilog:
+                                        n.customVerilog !== undefined
+                                          ? applyParameterValuesToVerilog(
+                                              n.customVerilog,
+                                              nextParams,
+                                              inspectedNodeDef.parameters
+                                            )
+                                          : undefined,
+                                    };
+                                  }),
+                                }));
+                              }
                             }}
-                            className="w-full rounded border border-[#DCE0E4] bg-white px-2 py-1 font-mono text-xs"
+                            className="w-full rounded border border-[#DCE0E4] bg-white px-2 py-1 font-mono text-xs focus:border-[#00979D] focus:outline-none"
                           />
                         )}
                         <p className="mt-1 text-[10.5px] text-slate-500">{param.description}</p>
@@ -2106,18 +2431,26 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                                   onUpdateProject(
                                     (p) => ({
                                       ...p,
-                                      nodes: p.nodes.map((n) =>
-                                        n.id === inspectedNode.id
-                                          ? {
-                                              ...n,
-                                              parameterValues: {
-                                                ...n.parameterValues,
-                                                [param.name]: file.name,
-                                              },
-                                              memInitData: String(reader.result || ''),
-                                            }
-                                          : n
-                                      ),
+                                      nodes: p.nodes.map((n) => {
+                                        if (n.id !== inspectedNode.id) return n;
+                                        const nextParams = {
+                                          ...n.parameterValues,
+                                          [param.name]: file.name,
+                                        };
+                                        return {
+                                          ...n,
+                                          parameterValues: nextParams,
+                                          customVerilog:
+                                            n.customVerilog !== undefined
+                                              ? applyParameterValuesToVerilog(
+                                                  n.customVerilog,
+                                                  nextParams,
+                                                  inspectedNodeDef.parameters
+                                                )
+                                              : undefined,
+                                          memInitData: String(reader.result || ''),
+                                        };
+                                      }),
                                     }),
                                     `Attached initialization image '${file.name}' to ${inspectedNode.instanceName}.`
                                   );
@@ -2147,9 +2480,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setCustomIpPrefill(
-                            inspectedNode.customVerilog ?? inspectedNodeDef.verilogModule
-                          );
+                          setCustomIpPrefill(inspectedLiveVerilog);
                           setCustomIpModalOpen(true);
                         }}
                         title="Save this Verilog module as a reusable Custom IP Block in SQLite"
@@ -2161,9 +2492,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={() =>
-                        handleCopyCode(inspectedNode.customVerilog ?? inspectedNodeDef.verilogModule)
-                      }
+                      onClick={() => handleCopyCode(inspectedLiveVerilog)}
                       title="Copy Module Verilog"
                       className="inline-flex items-center gap-1 rounded border border-[#DCE0E4] bg-white px-2 py-0.5 text-[10.5px] font-medium text-slate-600 hover:bg-slate-50"
                     >
@@ -2190,16 +2519,20 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                     </button>
                   </div>
                 </div>
+                {inspectedInstPreview && (
+                  <div
+                    title="Emitted top.v parameter override for this instance"
+                    className="mb-1.5 flex items-center gap-1.5 rounded border border-[#DCE0E4] bg-[#F8FAFC] px-2 py-1 font-mono text-[10.5px] text-slate-700 overflow-x-auto whitespace-nowrap"
+                  >
+                    <span className="text-[9.5px] font-sans font-semibold uppercase tracking-wide text-[#007B80] shrink-0">
+                      top.v
+                    </span>
+                    <span>{inspectedInstPreview}</span>
+                  </div>
+                )}
                 <VerilogCodeEditor
-                  value={inspectedNode.customVerilog ?? inspectedNodeDef.verilogModule}
-                  onChange={(code) => {
-                    onUpdateProject((p) => ({
-                      ...p,
-                      nodes: p.nodes.map((n) =>
-                        n.id === inspectedNode.id ? { ...n, customVerilog: code } : n
-                      ),
-                    }));
-                  }}
+                  value={inspectedLiveVerilog}
+                  onChange={handleInspectedVerilogChange}
                   heightClassName={inspectorWidth >= 480 ? 'h-80' : 'h-60'}
                   fontSize="sm"
                 />
@@ -2558,9 +2891,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
                 <button
                   type="button"
-                  onClick={() =>
-                    handleCopyCode(inspectedNode.customVerilog ?? inspectedNodeDef.verilogModule)
-                  }
+                  onClick={() => handleCopyCode(inspectedLiveVerilog)}
                   className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
                 >
                   {copiedRtl ? (
@@ -2579,10 +2910,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                 <button
                   type="button"
                   onClick={() =>
-                    downloadTextFile(
-                      `${inspectedNodeDef.id}.v`,
-                      inspectedNode.customVerilog ?? inspectedNodeDef.verilogModule
-                    )
+                    downloadTextFile(`${inspectedNodeDef.id}.v`, inspectedLiveVerilog)
                   }
                   className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
                 >
@@ -2603,15 +2931,8 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
             <div className="flex-1 min-h-0 p-3 flex flex-col">
               <VerilogCodeEditor
-                value={inspectedNode.customVerilog ?? inspectedNodeDef.verilogModule}
-                onChange={(code) => {
-                  onUpdateProject((p) => ({
-                    ...p,
-                    nodes: p.nodes.map((n) =>
-                      n.id === inspectedNode.id ? { ...n, customVerilog: code } : n
-                    ),
-                  }));
-                }}
+                value={inspectedLiveVerilog}
+                onChange={handleInspectedVerilogChange}
                 heightClassName="flex-1 h-full"
                 fontSize="md"
               />
@@ -2619,9 +2940,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
             <div className="flex items-center justify-between border-t border-slate-800 bg-[#1E293B] px-5 py-1.5 text-[11px] font-mono text-slate-400">
               <span>
-                Verilog-2001 / ECP5 RTL ·{' '}
-                {(inspectedNode.customVerilog ?? inspectedNodeDef.verilogModule).split('\n').length}{' '}
-                lines
+                Verilog-2001 / ECP5 RTL · {inspectedLiveVerilog.split('\n').length} lines
               </span>
               <span>Press Esc to exit full screen</span>
             </div>

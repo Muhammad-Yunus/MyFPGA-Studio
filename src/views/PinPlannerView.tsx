@@ -4,6 +4,11 @@ import { COLORLIGHT_BOARDS, getDefaultPinsForRevision } from '../data/boards';
 import { ColorlightBoardPinout } from '../components/ColorlightBoardPinout';
 import { BoardRevision, FpgaProject, IoStandard, PinAssignment, PullMode } from '../types/fpga';
 import { downloadTextFile, generateLpfContent } from '../utils/codeGenerators';
+import {
+  describeBoardPin,
+  switchBoardRevisionSynced,
+  updatePinAssignmentSynced,
+} from '../utils/pinSync';
 
 interface PinPlannerViewProps {
   project: FpgaProject;
@@ -21,13 +26,8 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
   const handleRevisionChange = (rev: BoardRevision) => {
     const updatedPins = getDefaultPinsForRevision(rev);
     onUpdateProject(
-      (p) => ({
-        ...p,
-        boardRevision: rev,
-        pins: updatedPins,
-        pllConfig: { ...p.pllConfig, clkinPin: COLORLIGHT_BOARDS[rev].oscPin },
-      }),
-      `Switched board target to Colorlight 5A-75E ${rev} and updated pin constraints.`
+      (p) => switchBoardRevisionSynced(p, rev, updatedPins),
+      `Switched board target to Colorlight 5A-75E ${rev} and synchronized pin constraints with canvas.`
     );
   };
 
@@ -36,17 +36,7 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
     field: keyof PinAssignment,
     value: string
   ) => {
-    onUpdateProject((p) => ({
-      ...p,
-      pins: p.pins.map((pin) => {
-        if (pin.id !== pinId) return pin;
-        // Enforce 74HC245 output-only direction if not bypassed
-        if (field === 'direction' && pin.isHub75 && !p.hub75BufferBypassed && value !== 'OUTPUT') {
-          return pin;
-        }
-        return { ...pin, [field]: value };
-      }),
-    }));
+    onUpdateProject((p) => updatePinAssignmentSynced(p, pinId, field, value));
   };
 
   const handleAddPin = () => {
@@ -54,6 +44,7 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
       selectedPinSite && !['GND', '3V3', 'PWR'].includes(selectedPinSite.toUpperCase())
         ? selectedPinSite
         : board.hub75Headers[0].pins.g0;
+    const meta = describeBoardPin(project.boardRevision, fallbackPin, 'OUTPUT');
     const newPin: PinAssignment = {
       id: `pin_${Date.now()}`,
       signalName: `gpio_user_${project.pins.length}`,
@@ -61,8 +52,9 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
       ioStandard: 'LVCMOS33',
       direction: 'OUTPUT',
       pullMode: 'NONE',
-      bufferType: 'Direct',
-      connector: selectedPortId,
+      bufferType: meta.bufferType,
+      connector: meta.connector,
+      isHub75: meta.isHub75,
     };
     onUpdateProject(
       (p) => ({ ...p, pins: [...p.pins, newPin] }),
@@ -104,6 +96,7 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
     );
     if (exists) return;
 
+    const meta = describeBoardPin(project.boardRevision, fpgaPin, 'OUTPUT');
     const newPin: PinAssignment = {
       id: `pin_${Date.now()}_${fpgaPin}`,
       signalName: normalizedSig,
@@ -111,9 +104,9 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
       ioStandard: 'LVCMOS33',
       direction: 'OUTPUT',
       pullMode: 'NONE',
-      bufferType: 'Buffered (74HC245)',
-      connector: `HUB75 ${portId}`,
-      isHub75: true,
+      bufferType: meta.bufferType,
+      connector: meta.connector,
+      isHub75: meta.isHub75,
     };
     onUpdateProject(
       (p) => ({ ...p, pins: [...p.pins, newPin] }),

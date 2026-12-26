@@ -18,6 +18,7 @@ import {
   sanitizeVerilogIdentifier,
   sanitizeVerilogModuleSource,
   sanitizeVerilogZeroWidthLiterals,
+  translateIce40PrimitivesForEcp5,
 } from './verilogParser';
 import {
   SCHEMATIC_COL_STEP,
@@ -499,7 +500,8 @@ function wrapIceCodeAsVerilogModule(
   paramNames: Array<{ name: string; defaultVal: string }>
 ): string {
   const cleanName = sanitizeVerilogIdentifier(modName, 'ice_mod');
-  const trimmed = sanitizeVerilogZeroWidthLiterals((rawBody || '').trim());
+  const rawSanitized = sanitizeVerilogZeroWidthLiterals((rawBody || '').trim());
+  const trimmed = translateIce40PrimitivesForEcp5(rawSanitized).code;
 
   // If the author already wrote a complete module ... endmodule in basic.code, rewrite its name cleanly
   if (/^\s*module\s+[a-zA-Z_]/m.test(trimmed) && /\bendmodule\b/.test(trimmed)) {
@@ -2124,6 +2126,27 @@ export function migrateIceToEcp5WithReport(
         pins.push(hp);
       }
     }
+  }
+
+  // Emit helpful migration notes for auto-converted iCE40 primitives and 12 MHz clock constants
+  let convertedIce40Count = 0;
+  for (const node of nodes) {
+    if (node.customVerilog && node.customVerilog.includes('[ECP5 Auto-Port] Converted iCE40')) {
+      convertedIce40Count++;
+    }
+    if (!isColorlightSource && node.parameterValues?.F !== undefined) {
+      const fNum = Number(String(node.parameterValues.F).replace(/_/g, ''));
+      if (fNum === 12000000) {
+        warnings.push(
+          `Block '${node.instanceName}' uses iCE40 clock parameter F=12000000 (12 MHz). Update F to ${Math.round(targetFreq * 1_000_000)} in the Inspector so timer periods match Colorlight ${targetFreq} MHz.`
+        );
+      }
+    }
+  }
+  if (convertedIce40Count > 0) {
+    warnings.push(
+      `Auto-converted iCE40-only primitive(s) (e.g. SB_IO/SB_GB) in ${convertedIce40Count} block(s) to ECP5-synthesizable RTL; configure input pull-ups via LPF PULLMODE=UP.`
+    );
   }
 
   const project: FpgaProject = {

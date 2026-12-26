@@ -574,7 +574,7 @@ endmodule`,
     parameters: [{ name: 'DEPTH', type: 'number', defaultValue: 2048, description: 'FIFO word depth (power of 2)' }],
     resources: { luts: 112, ebrs: 2, plls: 0, dsps: 0 },
     verilogModule: `module fifo_async_2kx16 #(
-  parameter integer DEPTH = 256
+  parameter integer DEPTH = 2048
 ) (
   input  wire        wr_clk,
   input  wire        rd_clk,
@@ -586,26 +586,27 @@ endmodule`,
   output wire        full,
   output wire        empty
 );
-  reg [15:0] mem [0:255];
-  reg [8:0]  wr_ptr, rd_ptr;
+  localparam integer ADDR_W = $clog2(DEPTH);
+  reg [15:0] mem [0:DEPTH-1];
+  reg [ADDR_W:0] wr_ptr, rd_ptr;
   always @(posedge wr_clk or negedge rst_n) begin
-    if (!rst_n) wr_ptr <= 9'd0;
+    if (!rst_n) wr_ptr <= {(ADDR_W+1){1'b0}};
     else if (wr_en && !full) begin
-      mem[wr_ptr[7:0]] <= din;
+      mem[wr_ptr[ADDR_W-1:0]] <= din;
       wr_ptr <= wr_ptr + 1'b1;
     end
   end
   always @(posedge rd_clk or negedge rst_n) begin
     if (!rst_n) begin
-      rd_ptr <= 9'd0;
+      rd_ptr <= {(ADDR_W+1){1'b0}};
       dout <= 16'd0;
     end else if (rd_en && !empty) begin
-      dout <= mem[rd_ptr[7:0]];
+      dout <= mem[rd_ptr[ADDR_W-1:0]];
       rd_ptr <= rd_ptr + 1'b1;
     end
   end
   assign empty = (wr_ptr == rd_ptr);
-  assign full = (wr_ptr[8] != rd_ptr[8]) && (wr_ptr[7:0] == rd_ptr[7:0]);
+  assign full = (wr_ptr[ADDR_W] != rd_ptr[ADDR_W]) && (wr_ptr[ADDR_W-1:0] == rd_ptr[ADDR_W-1:0]);
 endmodule`,
   },
   {
