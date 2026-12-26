@@ -284,16 +284,16 @@ export const COLORLIGHT_BOARDS: Record<BoardRevision, ColorlightBoardSpec> = {
     oscPin: 'P6',
     oscFreqMhz: 25,
     led1Pin: 'T6',
-    key1Pin: 'M13',
+    key1Pin: 'R7',
     phyModel: '2× Realtek RTL8211FD Dual GbE PHY',
     sdramModel: '1× ESMT M12L64322A-5T (2M×32 SDRAM)',
     spiFlashModel: 'Winbond 25Q32JVSIQ (32 Mbit)',
     hub75Headers: V60_HUB75_HEADERS,
-    j19Pins: buildJ19Pins('T6', 'M13'),
+    j19Pins: buildJ19Pins('T6', 'R7'),
     j20Pins: J20_LEGACY,
     jtagPins: JTAG_HEADER_PINS,
     notes:
-      'V8.2 production PCB keeping the V6.0/V8.0 HUB75 J1–J16 matrix, 25 MHz crystal P6, DATA_LED- T6, and KEY1 M13 across top (J8–J1) and bottom (J9–J16) edges.',
+      'V8.2 production PCB keeping the V6.0/V8.0 HUB75 J1–J16 matrix, 25 MHz crystal P6, DATA_LED- T6, and KEY1 R7 across top (J8–J1) and bottom (J9–J16) edges.',
   },
 };
 

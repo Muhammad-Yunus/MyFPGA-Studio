@@ -27,10 +27,13 @@ import {
   translateIce40PrimitivesForEcp5,
 } from '../src/utils/verilogParser';
 import { SAMPLE_ICE_FILES, migrateIceToEcp5WithReport, parseIceFile } from '../src/utils/iceParser';
-import { getDefaultPinsForRevision } from '../src/data/boards';
+import { COLORLIGHT_BOARDS, getDefaultPinsForRevision } from '../src/data/boards';
 import {
+  describePinLocation,
   ensurePinForAddedNode,
+  getGroupedBoardPinChoices,
   getLinkedPinBindingsForNode,
+  getUnusedPins,
   removePinsForDeletedNode,
   resolveLiveNodeHeader,
   switchBoardRevisionSynced,
@@ -368,7 +371,11 @@ describe('Icestudio (.ice) Real 1:1 Parser & Dependency Verilog Compiler', () =>
     expect(report.resolvedTunnels.sort()).toEqual(['loop', 'tic']);
     // 4 DFFs + 1 Heartbeat have implicit global clock wired to clk_25m [P6]
     expect(report.implicitClockTargets).toBe(5);
-    expect(report.preservedPins).toContain('led→T6');
+    // 4-LED design groups all outputs cleanly on HUB75 J1 instead of mixing T6 + J1
+    expect(proj.pins.find((p) => p.signalName === 'led')?.physicalPin).toBe('C4');
+    expect(proj.pins.find((p) => p.signalName === 'led_1')?.physicalPin).toBe('D4');
+    expect(proj.pins.find((p) => p.signalName === 'led_2')?.physicalPin).toBe('E4');
+    expect(proj.pins.find((p) => p.signalName === 'led_3')?.physicalPin).toBe('D3');
 
     // Verify full generated Verilog bundle & LPF pass Pre-Flight cleanly
     const preflight = verifyProjectPreflight(proj);
@@ -1757,20 +1764,36 @@ describe('Bidirectional Pin Synchronization (Board Pin Planner <-> Canvas)', () 
 
   it('syncs pin site edits, signal renames, buffer metadata, and PLL clock pin from Pin Planner to Canvas', () => {
     let proj = loadRingProject();
-    const ledPin = proj.pins.find((p) => p.signalName === 'led')!;
-    expect(ledPin.physicalPin).toBe('T6');
+    // 4-LED design maps ALL outputs to HUB75 J1 (never mixing T6 + J1)
+    expect(proj.pins.find((p) => p.signalName === 'led')!.physicalPin).toBe('C4');
+    expect(proj.pins.find((p) => p.signalName === 'led_1')!.physicalPin).toBe('D4');
+    expect(proj.pins.find((p) => p.signalName === 'led_2')!.physicalPin).toBe('E4');
+    expect(proj.pins.find((p) => p.signalName === 'led_3')!.physicalPin).toBe('D3');
+    expect(proj.pins.some((p) => p.physicalPin === 'T6')).toBe(false);
+    expect(getUnusedPins(proj)).toEqual([]);
 
-    // Change LED pin from T6 (Direct LED1) to C4 (HUB75 J1.R0 74HC245)
-    proj = updatePinAssignmentSynced(proj, ledPin.id, 'physicalPin', 'c4');
-    const updatedLedPin = proj.pins.find((p) => p.id === ledPin.id)!;
-    const ledNode = proj.nodes.find((n) => n.id === 'led-0')!;
-    expect(updatedLedPin.physicalPin).toBe('C4');
+    const ledPin = proj.pins.find((p) => p.signalName === 'led')!;
+    // Change LED pin from C4 (HUB75 J1.R0) to T6 (Direct LED1) and back to E3 (HUB75 J1.G1)
+    proj = updatePinAssignmentSynced(proj, ledPin.id, 'physicalPin', 't6');
+    let updatedLedPin = proj.pins.find((p) => p.id === ledPin.id)!;
+    let ledNode = proj.nodes.find((n) => n.id === 'led-0')!;
+    expect(updatedLedPin.physicalPin).toBe('T6');
+    expect(updatedLedPin.connector).toBe('LED1');
+    expect(updatedLedPin.bufferType).toBe('Direct (DATA_LED-)');
+    expect(updatedLedPin.isHub75).toBe(false);
+    expect(ledNode.parameterValues.PIN).toBe('T6');
+    expect(ledNode.titleOverride).toContain('[T6]');
+
+    proj = updatePinAssignmentSynced(proj, ledPin.id, 'physicalPin', 'e3');
+    updatedLedPin = proj.pins.find((p) => p.id === ledPin.id)!;
+    ledNode = proj.nodes.find((n) => n.id === 'led-0')!;
+    expect(updatedLedPin.physicalPin).toBe('E3');
     expect(updatedLedPin.connector).toBe('HUB75 J1');
     expect(updatedLedPin.bufferType).toBe('Buffered (74HC245)');
     expect(updatedLedPin.isHub75).toBe(true);
-    expect(ledNode.parameterValues.PIN).toBe('C4');
-    expect(ledNode.titleOverride).toContain('[C4]');
-    expect(resolveLiveNodeHeader(ledNode, 'Output', proj.pins)).toContain('[C4]');
+    expect(ledNode.parameterValues.PIN).toBe('E3');
+    expect(ledNode.titleOverride).toContain('[E3]');
+    expect(resolveLiveNodeHeader(ledNode, 'Output', proj.pins)).toContain('[E3]');
 
     // Rename signal in Pin Planner -> propagates to Canvas SIGNAL/SIGNALS/instanceName
     proj = updatePinAssignmentSynced(proj, ledPin.id, 'signalName', 'led_main');
@@ -1845,12 +1868,26 @@ describe('Bidirectional Pin Synchronization (Board Pin Planner <-> Canvas)', () 
     proj = removePinsForDeletedNode(proj, 'new_out');
     expect(proj.pins.length).toBe(initPinCount);
 
-    // Switching v8.2 -> v7.1 remaps LED1 T6 -> P11 and HUB75 J1.R0 C4 -> F3 without losing imported signals
+    // Adding an extra output without explicit PIN allocates an unused HUB75 J1 pin (never duplicating T6)
+    proj = ensurePinForAddedNode(proj, {
+      id: 'new_auto_out',
+      blockId: 'ice_output_pin',
+      instanceName: 'extra_led',
+      x: 420,
+      y: 420,
+      parameterValues: { SIGNAL: 'extra_led' },
+    });
+    expect(proj.pins.find((p) => p.id === 'pin_new_auto_out_0')?.physicalPin).toBe('E3');
+    expect(proj.pins.find((p) => p.id === 'pin_new_auto_out_0')?.isHub75).toBe(true);
+    proj = removePinsForDeletedNode(proj, 'new_auto_out');
+    expect(proj.pins.length).toBe(initPinCount);
+
+    // Switching v8.2 -> v7.1 remaps HUB75 J1.R0 C4 -> F3 and J1.G0 D4 -> F1 without losing imported signals
     proj = switchBoardRevisionSynced(proj, 'v7.1', getDefaultPinsForRevision('v7.1'));
     expect(proj.boardRevision).toBe('v7.1');
-    expect(proj.nodes.find((n) => n.id === 'led-0')!.parameterValues.PIN).toBe('P11');
-    expect(proj.nodes.find((n) => n.id === 'led-0')!.titleOverride).toContain('[P11]');
-    expect(proj.nodes.find((n) => n.id === 'led-1')!.parameterValues.PIN).toBe('F3');
+    expect(proj.nodes.find((n) => n.id === 'led-0')!.parameterValues.PIN).toBe('F3');
+    expect(proj.nodes.find((n) => n.id === 'led-0')!.titleOverride).toContain('[F3]');
+    expect(proj.nodes.find((n) => n.id === 'led-1')!.parameterValues.PIN).toBe('F1');
     expect(proj.pins.some((p) => p.signalName === 'led')).toBe(true);
 
     // Composite board block bindings resolve live pins
@@ -1954,8 +1991,28 @@ endmodule`;
       groupHierarchy: true,
     });
 
+    // v8.2 hardware-verified button pin is R7 (matching v6.0/v8.0); single-LED Mux 2-1 keeps strictly 3 pins
+    expect(COLORLIGHT_BOARDS['v8.2'].key1Pin).toBe('R7');
+    expect(COLORLIGHT_BOARDS['v8.2'].j19Pins.some((p) => p.pin === 'R7')).toBe(true);
+    expect(report.project.pins).toHaveLength(3);
+    expect(report.project.pins.find((p) => p.signalName === 'clk_25m')?.physicalPin).toBe('P6');
+    expect(report.project.pins.find((p) => p.signalName === 'pushbutton')?.physicalPin).toBe('R7');
+    expect(report.project.pins.find((p) => p.signalName === 'led')?.physicalPin).toBe('T6');
+    expect(report.project.pins.some((p) => p.signalName.startsWith('hub75_'))).toBe(false);
+
+    // Optional spare HUB75 pins are detected by getUnusedPins for 1-click cleanup
+    const reportWithSpare = migrateIceToEcp5WithReport(parsed, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: true,
+      groupHierarchy: true,
+    });
+    expect(reportWithSpare.project.pins).toHaveLength(13);
+    expect(getUnusedPins(reportWithSpare.project)).toHaveLength(10);
+
     const bundle = buildProjectSourceBundle(report.project);
     const lpf = bundle['colorlight_5a75e.lpf'];
+    expect(lpf).toContain('LOCATE COMP "pushbutton" SITE "R7";');
     expect(lpf).toContain('IOBUF PORT "pushbutton" IO_TYPE=LVCMOS33 PULLMODE=UP;');
 
     for (const [relPath, content] of Object.entries(bundle)) {
@@ -2038,5 +2095,49 @@ endmodule`,
       `SB_GB u_gb (.USER_SIGNAL_TO_GLOBAL_BUFFER(raw_clk), .GLOBAL_BUFFER_OUTPUT(gclk));`
     ).code;
     expect(sbGb).toContain('assign gclk = raw_clk;');
+  });
+
+  it('provides unique grouped board pin location labels and valid enum option lists across catalog blocks', () => {
+    const groupsV82 = getGroupedBoardPinChoices('v8.2');
+    const seen = new Set<string>();
+    for (const g of groupsV82) {
+      for (const opt of g.options) {
+        expect(seen.has(opt.pin), `Duplicate pin ball ${opt.pin}`).toBe(false);
+        seen.add(opt.pin);
+      }
+    }
+    expect(describePinLocation('v8.2', 'R7')).toContain('Onboard Button');
+    expect(describePinLocation('v8.2', 'T6')).toContain('Onboard LED1');
+    expect(describePinLocation('v8.2', 'P6')).toContain('Onboard Clock');
+    expect(describePinLocation('v8.2', 'C4')).toContain('HUB75 J1 · Pin 1 (R0)');
+    expect(describePinLocation('v8.2', 'M3')).toContain('Pin 13 (CLK');
+    expect(describePinLocation('v7.1', 'M13')).toContain('Onboard Button');
+    expect(describePinLocation('v7.1', 'P11')).toContain('Onboard LED1');
+
+    // Every parameter with options[] must include its own defaultValue
+    const checkedIds = [
+      'ice_prescalern',
+      'ice_debouncer',
+      'iceserial_tx_sys',
+      'jedi_i2c',
+      'jedi_servo_pwm_8bits',
+      'fifo_async_2kx16',
+      'hub75_led_matrix_driver',
+      'uart_rx_tx_fifo',
+      'spi_master_fifo',
+      'basic_memory',
+    ];
+    for (const id of checkedIds) {
+      const def = getIpBlock(id)!;
+      expect(def, `Missing block ${id}`).toBeDefined();
+      const optionParams = def.parameters.filter((p) => p.options && p.options.length > 0);
+      expect(optionParams.length, `Expected option list params on ${id}`).toBeGreaterThan(0);
+      for (const p of optionParams) {
+        expect(
+          p.options!.includes(String(p.defaultValue)),
+          `${id}.${p.name} defaultValue ${p.defaultValue} missing from options`
+        ).toBe(true);
+      }
+    }
   });
 });

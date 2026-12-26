@@ -29,9 +29,23 @@ const CONNECTOR_AND_INTERNAL_BLOCKS: IpBlockDefinition[] = [
     description: 'Physical PCB clock oscillator (P6) and active-low reset pushbutton input bridge.',
     ports: [
       { id: 'clk_25m', name: 'clk_25m', direction: 'output', width: 1, type: 'clock', pinHint: 'P6' },
-      { id: 'rst_n', name: 'rst_n', direction: 'output', width: 1, type: 'reset', pinHint: 'M13' },
+      { id: 'rst_n', name: 'rst_n', direction: 'output', width: 1, type: 'reset', pinHint: 'R7' },
     ],
-    parameters: [{ name: 'OSC_FREQ_MHZ', type: 'number', defaultValue: 25, description: 'Board reference crystal frequency (MHz)' }],
+    parameters: [
+      {
+        name: 'OSC_FREQ_MHZ',
+        type: 'number',
+        defaultValue: 25,
+        description: 'Board reference crystal frequency (MHz)',
+        options: ['12', '25', '50', '100'],
+        optionLabels: {
+          '12': '12 MHz',
+          '25': '25 MHz (Colorlight 5A-75E Y1)',
+          '50': '50 MHz',
+          '100': '100 MHz',
+        },
+      },
+    ],
     resources: { luts: 0, ebrs: 0, plls: 0, dsps: 0 },
     verilogModule: '// Physical board oscillator & reset bridge handled in top.v',
   },
@@ -46,7 +60,7 @@ const CONNECTOR_AND_INTERNAL_BLOCKS: IpBlockDefinition[] = [
     description: 'J19 unbuffered header pins (UART RX P11, KEY1 tactile input).',
     ports: [
       { id: 'uart_rx_pin', name: 'uart_rx_pin', direction: 'output', width: 1, type: 'bit', pinHint: 'P11' },
-      { id: 'key1_pin', name: 'key1_pin', direction: 'output', width: 1, type: 'bit', pinHint: 'M13' },
+      { id: 'key1_pin', name: 'key1_pin', direction: 'output', width: 1, type: 'bit', pinHint: 'R7' },
     ],
     parameters: [],
     resources: { luts: 0, ebrs: 0, plls: 0, dsps: 0 },
@@ -127,8 +141,32 @@ const CONNECTOR_AND_INTERNAL_BLOCKS: IpBlockDefinition[] = [
       { id: 'hub75_sync', name: 'hub75_sync[3:0]', direction: 'output', width: 4, type: 'hub75' },
     ],
     parameters: [
-      { name: 'CLK_FREQ_HZ', type: 'number', defaultValue: 50000000, description: 'System clock frequency in Hz' },
-      { name: 'BAUD_RATE', type: 'number', defaultValue: 115200, description: 'UART baud rate' },
+      {
+        name: 'CLK_FREQ_HZ',
+        type: 'number',
+        defaultValue: 50000000,
+        description: 'System clock frequency in Hz',
+        options: ['12000000', '25000000', '50000000', '75000000', '100000000'],
+        optionLabels: {
+          '12000000': '12 MHz (12000000 Hz)',
+          '25000000': '25 MHz (Colorlight Y1)',
+          '50000000': '50 MHz (Default PLL)',
+          '75000000': '75 MHz',
+          '100000000': '100 MHz',
+        },
+      },
+      {
+        name: 'BAUD_RATE',
+        type: 'number',
+        defaultValue: 115200,
+        description: 'UART baud rate',
+        options: ['9600', '19200', '38400', '57600', '115200', '230400', '460800', '921600', '1000000'],
+        optionLabels: {
+          '115200': '115200 bps (Default)',
+          '921600': '921600 bps (High Speed)',
+          '1000000': '1 Mbps',
+        },
+      },
     ],
     resources: { luts: 142, ebrs: 0, plls: 0, dsps: 0 },
     verilogModule: `module top_logic_blinky_uart #(
@@ -571,7 +609,23 @@ endmodule`,
       { id: 'full', name: 'full', direction: 'output', width: 1, type: 'bit' },
       { id: 'empty', name: 'empty', direction: 'output', width: 1, type: 'bit' },
     ],
-    parameters: [{ name: 'DEPTH', type: 'number', defaultValue: 2048, description: 'FIFO word depth (power of 2)' }],
+    parameters: [
+      {
+        name: 'DEPTH',
+        type: 'number',
+        defaultValue: 2048,
+        description: 'FIFO word depth (power of 2)',
+        options: ['256', '512', '1024', '2048', '4096', '8192'],
+        optionLabels: {
+          '256': '256 words (8-bit addr)',
+          '512': '512 words (9-bit addr)',
+          '1024': '1024 words (10-bit addr)',
+          '2048': '2048 words (11-bit addr · Default)',
+          '4096': '4096 words (12-bit addr)',
+          '8192': '8192 words (13-bit addr)',
+        },
+      },
+    ],
     resources: { luts: 112, ebrs: 2, plls: 0, dsps: 0 },
     verilogModule: `module fifo_async_2kx16 #(
   parameter integer DEPTH = 2048
@@ -672,7 +726,19 @@ endmodule`,
       { id: 'm_wb_we', name: 'm_wb_we', direction: 'output', width: 1, type: 'wishbone' },
       { id: 'm_wb_stb', name: 'm_wb_stb', direction: 'output', width: 1, type: 'wishbone' },
     ],
-    parameters: [{ name: 'BURST_LEN', type: 'number', defaultValue: 16, description: 'Words per DMA burst' }],
+    parameters: [
+      {
+        name: 'BURST_LEN',
+        type: 'number',
+        defaultValue: 16,
+        description: 'Words per DMA burst',
+        options: ['1', '2', '4', '8', '16', '32', '64'],
+        optionLabels: {
+          '1': '1 word (Single)',
+          '16': '16 words (Default)',
+        },
+      },
+    ],
     resources: { luts: 310, ebrs: 0, plls: 0, dsps: 0 },
     verilogModule: `module dma_controller_1ch #(
   parameter integer BURST_LEN = 16
@@ -1327,8 +1393,32 @@ endmodule`,
       { id: 'rx_data', name: 'rx_data[7:0]', direction: 'output', width: 8, type: 'bus' },
     ],
     parameters: [
-      { name: 'CLK_FREQ_HZ', type: 'number', defaultValue: 50000000, description: 'Clock frequency (Hz)' },
-      { name: 'BAUD_RATE', type: 'number', defaultValue: 115200, description: 'Target baud rate' },
+      {
+        name: 'CLK_FREQ_HZ',
+        type: 'number',
+        defaultValue: 50000000,
+        description: 'Clock frequency (Hz)',
+        options: ['12000000', '25000000', '50000000', '75000000', '100000000'],
+        optionLabels: {
+          '12000000': '12 MHz (12000000 Hz)',
+          '25000000': '25 MHz (Colorlight Y1)',
+          '50000000': '50 MHz (Default PLL)',
+          '75000000': '75 MHz',
+          '100000000': '100 MHz',
+        },
+      },
+      {
+        name: 'BAUD_RATE',
+        type: 'number',
+        defaultValue: 115200,
+        description: 'Target baud rate',
+        options: ['9600', '19200', '38400', '57600', '115200', '230400', '460800', '921600', '1000000'],
+        optionLabels: {
+          '115200': '115200 bps (Default)',
+          '921600': '921600 bps (High Speed)',
+          '1000000': '1 Mbps',
+        },
+      },
     ],
     resources: { luts: 128, ebrs: 0, plls: 0, dsps: 0 },
     verilogModule: `module uart_rx_tx_fifo #(
@@ -1401,7 +1491,24 @@ endmodule`,
       { id: 'cs_n', name: 'cs_n', direction: 'output', width: 1, type: 'bit' },
       { id: 'rx_byte', name: 'rx_byte[7:0]', direction: 'output', width: 8, type: 'bus' },
     ],
-    parameters: [{ name: 'CLK_DIV', type: 'number', defaultValue: 8, description: 'SCLK clock divider' }],
+    parameters: [
+      {
+        name: 'CLK_DIV',
+        type: 'number',
+        defaultValue: 8,
+        description: 'SCLK clock divider',
+        options: ['2', '4', '8', '16', '32', '64', '128'],
+        optionLabels: {
+          '2': '÷2 (Fastest)',
+          '4': '÷4',
+          '8': '÷8 (Default)',
+          '16': '÷16',
+          '32': '÷32',
+          '64': '÷64',
+          '128': '÷128 (Slowest)',
+        },
+      },
+    ],
     resources: { luts: 88, ebrs: 0, plls: 0, dsps: 0 },
     verilogModule: `module spi_master_fifo #(
   parameter integer CLK_DIV = 8
@@ -1550,7 +1657,21 @@ endmodule`,
       { id: 'hub75_rgb', name: 'hub75_rgb[5:0]', direction: 'output', width: 6, type: 'hub75' },
       { id: 'hub75_sync', name: 'hub75_sync[3:0]', direction: 'output', width: 4, type: 'hub75' },
     ],
-    parameters: [{ name: 'COLS', type: 'number', defaultValue: 64, description: 'Horizontal pixel columns' }],
+    parameters: [
+      {
+        name: 'COLS',
+        type: 'number',
+        defaultValue: 64,
+        description: 'Horizontal pixel columns',
+        options: ['32', '64', '128', '256'],
+        optionLabels: {
+          '32': '32 px panel',
+          '64': '64 px panel (Default)',
+          '128': '128 px (2×64 chained)',
+          '256': '256 px (4×64 chained)',
+        },
+      },
+    ],
     resources: { luts: 280, ebrs: 1, plls: 0, dsps: 0 },
     verilogModule: `module hub75_led_matrix_driver #(
   parameter integer COLS = 64
@@ -1879,7 +2000,7 @@ endmodule`,
     ports: [{ id: 'out', name: 'out', direction: 'output', width: 1, type: 'bit' }],
     parameters: [
       { name: 'SIGNAL', type: 'string', defaultValue: 'in_pin', description: 'Top-level Verilog port name' },
-      { name: 'PIN', type: 'string', defaultValue: 'M13', description: 'CABGA256 physical ball coordinate' },
+      { name: 'PIN', type: 'string', defaultValue: 'R7', description: 'CABGA256 physical ball coordinate' },
     ],
     resources: { luts: 0, ebrs: 0, plls: 0, dsps: 0 },
     verilogModule: '// Icestudio physical input pad mapped in top.v',

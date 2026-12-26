@@ -1032,8 +1032,7 @@ function isValidEcp5Ball(coord: string): boolean {
   return /^[A-T](?:[1-9]|1[0-6])$/i.test(coord.trim());
 }
 
-const SAFE_COLORLIGHT_OUTPUT_POOL = ['T6', 'C4', 'D4', 'E4', 'D3', 'E3', 'F4', 'P12', 'G3', 'H4', 'N5', 'N3', 'P3', 'P4', 'M4', 'N1'];
-const SAFE_COLORLIGHT_INPUT_POOL = ['M13', 'P11', 'R7', 'P12', 'T3', 'R4', 'L4', 'L5'];
+const AUX_COLORLIGHT_INPUT_POOL = ['P11', 'M13', 'P12', 'T3', 'R4', 'L4', 'L5'];
 
 function snapToGrid(value: number, grid = SCHEMATIC_GRID_SIZE): number {
   return snapToSchematicGrid(value, grid);
@@ -1641,6 +1640,34 @@ export function migrateIceToEcp5WithReport(
     return unique;
   };
 
+  // Build revision-aware pin pools:
+  // - Buttons / inputs default to board.key1Pin (R7 on v8.2/v8.0/v6.0, M13 on v7.1)
+  // - Single output (1 LED) uses onboard LED1 (T6 on v8.2/v8.0/v6.0)
+  // - Multiple outputs (>1 LED) ALL map cleanly to J1 HUB75 pins instead of mixing T6 + J1
+  const j1 = board.hub75Headers[0].pins;
+  const j1OutputPool = [
+    j1.r0, j1.g0, j1.b0, j1.r1, j1.g1, j1.b1,
+    j1.a, j1.b, j1.clk, j1.lat, j1.oe, j1.c, j1.d, j1.e,
+  ].filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx);
+  const j1PinSet = new Set(j1OutputPool.map((p) => p.toUpperCase()));
+  const totalOutputPins = blocks.reduce((sum, blk) => {
+    if (blk.type !== 'basic.output') return sum;
+    return sum + (blk.data?.pins && blk.data.pins.length > 0 ? blk.data.pins.length : 1);
+  }, 0);
+  const hasUnassignedOutputPin = blocks.some((blk) => {
+    if (blk.type !== 'basic.output') return false;
+    const pinEntries = blk.data?.pins && blk.data.pins.length > 0 ? blk.data.pins : [{ value: '' }];
+    return pinEntries.some((pe) => !(pe?.value || '').trim());
+  });
+  const outputPinPool =
+    totalOutputPins > 1
+      ? [...j1OutputPool, board.led1Pin]
+      : [board.led1Pin, ...j1OutputPool];
+  const inputPinPool = [
+    board.key1Pin,
+    ...AUX_COLORLIGHT_INPUT_POOL.filter((p) => p !== board.key1Pin),
+  ];
+
   const allocPhysicalPin = (
     preferred: string | undefined,
     dir: 'INPUT' | 'OUTPUT',
@@ -1648,7 +1675,17 @@ export function migrateIceToEcp5WithReport(
     sigName: string
   ): string => {
     const cleanPref = (preferred || '').trim().toUpperCase();
-    if (isColorlightSource && isValidEcp5Ball(cleanPref) && !usedPins.has(cleanPref)) {
+    const shouldGroupMultiOutputOnJ1 =
+      dir === 'OUTPUT' &&
+      totalOutputPins > 1 &&
+      hasUnassignedOutputPin &&
+      cleanPref === board.led1Pin;
+    if (
+      isColorlightSource &&
+      isValidEcp5Ball(cleanPref) &&
+      !usedPins.has(cleanPref) &&
+      !shouldGroupMultiOutputOnJ1
+    ) {
       usedPins.add(cleanPref);
       preservedPins.push(`${sigName}→${cleanPref}`);
       return cleanPref;
@@ -1665,16 +1702,20 @@ export function migrateIceToEcp5WithReport(
       }
       return board.oscPin;
     }
-    const pool = dir === 'OUTPUT' ? SAFE_COLORLIGHT_OUTPUT_POOL : SAFE_COLORLIGHT_INPUT_POOL;
-    const picked = pool.find((p) => !usedPins.has(p)) || 'T6';
+    const pool = dir === 'OUTPUT' ? outputPinPool : inputPinPool;
+    const picked = pool.find((p) => !usedPins.has(p)) || (dir === 'OUTPUT' ? board.led1Pin : board.key1Pin);
     usedPins.add(picked);
     remappedPins.push({
       signal: sigName,
       fromPin: cleanPref || 'unassigned',
       toPin: picked,
-      reason: cleanPref
+      reason: shouldGroupMultiOutputOnJ1
+        ? `Moved '${cleanPref}' to HUB75 J1 (${picked}) so all ${totalOutputPins} outputs stay grouped on J1`
+        : cleanPref
         ? isColorlightSource
           ? `Pin '${cleanPref}' already used; reassigned to ${picked}`
+          : dir === 'OUTPUT' && totalOutputPins > 1
+          ? `Converted ${json.design.board || 'source'} pin '${cleanPref}' to HUB75 J1 (${picked}) so all ${totalOutputPins} outputs stay grouped on J1`
           : `Converted ${json.design.board || 'source'} pin '${cleanPref}' to Colorlight ${picked}`
         : `Unassigned pin in .ice; auto-assigned to Colorlight ${picked}`,
     });
@@ -1717,6 +1758,7 @@ export function migrateIceToEcp5WithReport(
         const sigName = allocSignalName(desiredSig, 'in');
         const physPin = allocPhysicalPin(pe.value, 'INPUT', isClk && idx === 0, sigName);
         sigList.push(sigName);
+        const isKey1 = !isClk && physPin.toUpperCase() === board.key1Pin.toUpperCase();
         pins.push({
           id: `pin_${b.id}_${idx}`,
           signalName: sigName,
@@ -1724,12 +1766,16 @@ export function migrateIceToEcp5WithReport(
           ioStandard: 'LVCMOS33',
           direction: 'INPUT',
           pullMode: isClk ? 'NONE' : 'UP',
-          bufferType: isClk ? 'Direct (25MHz OSC)' : 'Direct (Icestudio Input)',
-          connector: isClk ? 'OSC' : 'GPIO',
+          bufferType: isClk
+            ? `Direct (${board.oscFreqMhz}MHz Y1 OSC)`
+            : isKey1
+            ? 'Direct (J28 KEY+ Button)'
+            : 'Direct (Input)',
+          connector: isClk ? 'Y1 OSC' : isKey1 ? 'J28 KEY1' : 'GPIO',
         });
       });
 
-      const primaryPin = pins[pins.length - sigList.length]?.physicalPin || 'M13';
+      const primaryPin = pins[pins.length - sigList.length]?.physicalPin || board.key1Pin;
       nodes.push({
         id: b.id,
         blockId: 'ice_input_pin',
@@ -1771,7 +1817,8 @@ export function migrateIceToEcp5WithReport(
         const sigName = allocSignalName(desiredSig, 'out');
         const physPin = allocPhysicalPin(pe.value, 'OUTPUT', false, sigName);
         sigList.push(sigName);
-        const hubMatch = ['C4', 'D4', 'E4', 'D3', 'E3', 'F4'].includes(physPin);
+        const hubMatch = j1PinSet.has(physPin.toUpperCase());
+        const isLed1 = physPin.toUpperCase() === board.led1Pin.toUpperCase();
         pins.push({
           id: `pin_${b.id}_${idx}`,
           signalName: sigName,
@@ -1779,13 +1826,13 @@ export function migrateIceToEcp5WithReport(
           ioStandard: 'LVCMOS33',
           direction: 'OUTPUT',
           pullMode: 'NONE',
-          bufferType: hubMatch ? 'Buffered (74HC245)' : physPin === 'T6' ? 'Direct (LED1)' : 'Direct (Icestudio Output)',
-          connector: hubMatch ? 'J1' : 'LED/GPIO',
+          bufferType: hubMatch ? 'Buffered (74HC245)' : isLed1 ? 'Direct (DATA_LED-)' : 'Direct (Output)',
+          connector: hubMatch ? 'HUB75 J1' : isLed1 ? 'LED1' : 'GPIO',
           isHub75: hubMatch,
         });
       });
 
-      const primaryPin = pins[pins.length - sigList.length]?.physicalPin || 'T6';
+      const primaryPin = pins[pins.length - sigList.length]?.physicalPin || board.led1Pin;
       const firstPinName = (pinEntries[0]?.name || '').trim();
       const displayOutName =
         firstPinName && firstPinName.toUpperCase() !== 'NULL' ? firstPinName : b.data?.name || sigList[0];

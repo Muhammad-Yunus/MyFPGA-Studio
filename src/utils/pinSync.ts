@@ -82,26 +82,123 @@ export function describeBoardPin(
   };
 }
 
-export function getAllBoardPinChoices(revision: BoardRevision): Array<{ pin: string; label: string }> {
+export interface GroupedPinChoice {
+  pin: string;
+  label: string;
+  compactLabel: string;
+  location: string;
+  isOnboard: boolean;
+  isSharedHub75?: boolean;
+}
+
+export interface PinChoiceGroup {
+  groupLabel: string;
+  options: GroupedPinChoice[];
+}
+
+const HUB75_PIN_META: Record<string, { idcPin: number; label: string; shared?: boolean }> = {
+  r0: { idcPin: 1, label: 'R0' },
+  g0: { idcPin: 2, label: 'G0' },
+  b0: { idcPin: 3, label: 'B0' },
+  r1: { idcPin: 5, label: 'R1' },
+  g1: { idcPin: 6, label: 'G1' },
+  b1: { idcPin: 7, label: 'B1' },
+  e: { idcPin: 8, label: 'E', shared: true },
+  a: { idcPin: 9, label: 'A', shared: true },
+  b: { idcPin: 10, label: 'B', shared: true },
+  c: { idcPin: 11, label: 'C', shared: true },
+  d: { idcPin: 12, label: 'D', shared: true },
+  clk: { idcPin: 13, label: 'CLK', shared: true },
+  lat: { idcPin: 14, label: 'STB', shared: true },
+  oe: { idcPin: 15, label: 'OE', shared: true },
+};
+
+export function getGroupedBoardPinChoices(revision: BoardRevision): PinChoiceGroup[] {
   const board = COLORLIGHT_BOARDS[revision];
   const seen = new Set<string>();
-  const list: Array<{ pin: string; label: string }> = [];
-  const push = (pin: string, label: string) => {
-    const p = normalizePinSite(pin);
-    if (!p || p === 'GND' || p === '3V3' || p === 'PWR' || seen.has(p)) return;
+  const groups: PinChoiceGroup[] = [];
+
+  const register = (choice: GroupedPinChoice): GroupedPinChoice | null => {
+    const p = normalizePinSite(choice.pin);
+    if (!p || p === 'GND' || p === '3V3' || p === 'PWR' || seen.has(p)) return null;
     seen.add(p);
-    list.push({ pin: p, label });
+    return { ...choice, pin: p };
   };
 
-  push(board.oscPin, `Y1 ${board.oscFreqMhz}MHz OSC`);
-  push(board.led1Pin, 'LED1 (DATA_LED-)');
-  push(board.key1Pin, 'J28 KEY+ (KEY1)');
+  const onboardOptions: GroupedPinChoice[] = [
+    register({
+      pin: board.key1Pin,
+      label: `${board.key1Pin} — Onboard Button (J28 KEY+)`,
+      compactLabel: `${board.key1Pin} · Onboard KEY+`,
+      location: 'Onboard Button (J28 KEY+)',
+      isOnboard: true,
+    }),
+    register({
+      pin: board.led1Pin,
+      label: `${board.led1Pin} — Onboard LED1 (DATA_LED-)`,
+      compactLabel: `${board.led1Pin} · Onboard LED1`,
+      location: 'Onboard LED1 (DATA_LED-)',
+      isOnboard: true,
+    }),
+    register({
+      pin: board.oscPin,
+      label: `${board.oscPin} — Onboard Clock ${board.oscFreqMhz} MHz (Y1 OSC)`,
+      compactLabel: `${board.oscPin} · Y1 ${board.oscFreqMhz}MHz OSC`,
+      location: `Onboard Clock ${board.oscFreqMhz} MHz (Y1 OSC)`,
+      isOnboard: true,
+    }),
+  ].filter((x): x is GroupedPinChoice => x !== null);
+
+  if (onboardOptions.length > 0) {
+    groups.push({
+      groupLabel: `Onboard (${board.label})`,
+      options: onboardOptions,
+    });
+  }
+
   for (const h of board.hub75Headers) {
-    for (const [k, v] of Object.entries(h.pins)) {
-      push(v, `HUB75 ${h.id}.${k.toUpperCase()}`);
+    const opts: GroupedPinChoice[] = [];
+    const orderedKeys = ['r0', 'g0', 'b0', 'r1', 'g1', 'b1', 'a', 'b', 'c', 'd', 'e', 'clk', 'lat', 'oe'] as const;
+    for (const k of orderedKeys) {
+      const val = h.pins[k];
+      const info = HUB75_PIN_META[k] || { idcPin: 0, label: k.toUpperCase() };
+      const sharedSuffix = info.shared ? ' · shared J1–J16' : '';
+      const location = `HUB75 ${h.id} · Pin ${info.idcPin} (${info.label}${sharedSuffix})`;
+      const item = register({
+        pin: val,
+        label: `${val} — ${h.id} · Pin ${info.idcPin} (${info.label}${sharedSuffix})`,
+        compactLabel: `${val} · ${h.id}.${info.label} (P${info.idcPin})`,
+        location,
+        isOnboard: false,
+        isSharedHub75: info.shared,
+      });
+      if (item) opts.push(item);
+    }
+    if (opts.length > 0) {
+      groups.push({
+        groupLabel: `HUB75 ${h.id} (74HC245 Output Header)`,
+        options: opts,
+      });
     }
   }
-  return list;
+
+  return groups;
+}
+
+export function describePinLocation(revision: BoardRevision, physicalPin: string): string {
+  const site = normalizePinSite(physicalPin);
+  if (!site) return 'Unassigned';
+  for (const g of getGroupedBoardPinChoices(revision)) {
+    const found = g.options.find((o) => o.pin === site);
+    if (found) return found.location;
+  }
+  return `Custom FPGA Ball (${site})`;
+}
+
+export function getAllBoardPinChoices(revision: BoardRevision): Array<{ pin: string; label: string }> {
+  return getGroupedBoardPinChoices(revision).flatMap((g) =>
+    g.options.map((o) => ({ pin: o.pin, label: o.location }))
+  );
 }
 
 export function findPinForSignalNames(
@@ -495,9 +592,43 @@ export function ensurePinForAddedNode(project: FpgaProject, node: CanvasNode): F
   while (existingSigs.has(sigName.toLowerCase())) {
     sigName = `${baseSig}_${suffix++}`;
   }
-  const physPin = normalizePinSite(
-    String(node.parameterValues?.PIN || (expectedDir === 'INPUT' ? board.key1Pin : board.led1Pin))
-  );
+  const explicitPin = normalizePinSite(String(node.parameterValues?.PIN || ''));
+  const usedPins = new Set(project.pins.map((p) => normalizePinSite(p.physicalPin)));
+  const j1 = board.hub75Headers[0].pins;
+  const j1OutputPool = [
+    j1.r0,
+    j1.g0,
+    j1.b0,
+    j1.r1,
+    j1.g1,
+    j1.b1,
+    j1.a,
+    j1.b,
+    j1.clk,
+    j1.lat,
+    j1.oe,
+    j1.c,
+    j1.d,
+    j1.e,
+  ].map(normalizePinSite);
+  const inputPool = [
+    board.key1Pin,
+    ...['P11', 'M13', 'P12', 'T3', 'R4', 'L4', 'L5'].filter(
+      (p) => p !== board.key1Pin && p !== board.oscPin && p !== board.led1Pin
+    ),
+  ].map(normalizePinSite);
+
+  let physPin = explicitPin;
+  if (!physPin) {
+    if (expectedDir === 'OUTPUT') {
+      const hasExistingOutputPin = project.pins.some((p) => p.direction === 'OUTPUT');
+      physPin = hasExistingOutputPin
+        ? j1OutputPool.find((p) => !usedPins.has(p)) || normalizePinSite(board.led1Pin)
+        : normalizePinSite(board.led1Pin);
+    } else {
+      physPin = inputPool.find((p) => !usedPins.has(p)) || normalizePinSite(board.key1Pin);
+    }
+  }
   const meta = describeBoardPin(project.boardRevision, physPin, expectedDir);
   const pinRow: PinAssignment = {
     id: `pin_${node.id}_0`,
@@ -753,5 +884,49 @@ export function switchBoardRevisionSynced(
     boardRevision: nextRev,
     pins: nextPins,
     pllConfig: { ...project.pllConfig, clkinPin: nextBoard.oscPin },
+  });
+}
+
+/**
+ * Returns non-locked PinAssignment rows not referenced by any Canvas I/O node.
+ * Only activates for schematics that explicitly model pads with ice_input_pin / ice_output_pin blocks.
+ */
+export function getUnusedPins(project: FpgaProject): PinAssignment[] {
+  const ioNodes = project.nodes.filter(
+    (n) => n.blockId === 'ice_input_pin' || n.blockId === 'ice_output_pin'
+  );
+  if (ioNodes.length === 0) return [];
+
+  const hasHub75Block = project.nodes.some((n) => n.blockId === 'hub75_j1_output');
+  const usedPinIds = new Set<string>();
+  const usedSignals = new Set<string>();
+
+  for (const node of ioNodes) {
+    if (node.id === 'ice-sys-clk') usedPinIds.add('pin_sysclk');
+    const primary = findPrimaryPinForNode(project.pins, node);
+    if (primary) usedPinIds.add(primary.id);
+    for (const sig of getNodeSignalList(node)) {
+      usedSignals.add(sig.toLowerCase());
+    }
+  }
+
+  for (const node of project.nodes) {
+    if (
+      node.blockId === 'board_colorlight_5a75e' ||
+      node.blockId === 'j19_inputs' ||
+      node.blockId === 'j20_outputs'
+    ) {
+      for (const b of getLinkedPinBindingsForNode(node, project.pins)) {
+        if (b.pin) usedPinIds.add(b.pin.id);
+      }
+    }
+  }
+
+  return project.pins.filter((pin) => {
+    if (pin.locked) return false;
+    if (usedPinIds.has(pin.id)) return false;
+    if (usedSignals.has(pin.signalName.toLowerCase())) return false;
+    if (hasHub75Block && pin.isHub75) return false;
+    return true;
   });
 }

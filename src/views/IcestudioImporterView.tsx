@@ -335,7 +335,7 @@ export const IcestudioImporterView: React.FC<IcestudioImporterViewProps> = ({
                   }
                   className="accent-[#00979D] w-4 h-4"
                 />
-                Append spare Colorlight HUB75 output constraints to .lpf
+                Also append 10 spare HUB75 J1 pins to .lpf (not needed for simple button/LED projects)
               </label>
             </div>
           </div>

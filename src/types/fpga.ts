@@ -50,6 +50,7 @@ export interface IpParameter {
   defaultValue: string | number | boolean;
   description: string;
   options?: string[];
+  optionLabels?: Record<string, string>;
 }
 
 export interface ResourceFootprint {

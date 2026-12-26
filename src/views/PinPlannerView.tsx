@@ -2,10 +2,12 @@ import React, { useMemo, useState } from 'react';
 import { Check, Copy, Download, Plus, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import { COLORLIGHT_BOARDS, getDefaultPinsForRevision } from '../data/boards';
 import { ColorlightBoardPinout } from '../components/ColorlightBoardPinout';
+import { BoardPinSelect } from '../components/BoardPinSelect';
 import { BoardRevision, FpgaProject, IoStandard, PinAssignment, PullMode } from '../types/fpga';
 import { downloadTextFile, generateLpfContent } from '../utils/codeGenerators';
 import {
   describeBoardPin,
+  getUnusedPins,
   switchBoardRevisionSynced,
   updatePinAssignmentSynced,
 } from '../utils/pinSync';
@@ -66,6 +68,17 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
     onUpdateProject(
       (p) => ({ ...p, pins: p.pins.filter((pin) => pin.id !== pinId) }),
       'Removed pin assignment from LPF.'
+    );
+  };
+
+  const unusedPins = useMemo(() => getUnusedPins(project), [project]);
+
+  const handleRemoveUnusedPins = () => {
+    if (unusedPins.length === 0) return;
+    const removeIds = new Set(unusedPins.map((pin) => pin.id));
+    onUpdateProject(
+      (p) => ({ ...p, pins: p.pins.filter((pin) => !removeIds.has(pin.id)) }),
+      `Removed ${removeIds.size} unused pin constraint${removeIds.size === 1 ? '' : 's'} from LPF.`
     );
   };
 
@@ -324,14 +337,27 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
                   ({project.pins.length})
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={handleAddPin}
-                className="inline-flex items-center gap-1 rounded bg-[#00979D] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#007F85] whitespace-nowrap shrink-0"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Add Signal Pin
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {unusedPins.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveUnusedPins}
+                    className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 whitespace-nowrap shrink-0"
+                    title="Remove pin constraints not connected to any Canvas I/O block"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Remove Unused ({unusedPins.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleAddPin}
+                  className="inline-flex items-center gap-1 rounded bg-[#00979D] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#007F85] whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Signal Pin
+                </button>
+              </div>
             </div>
 
             <div className="overflow-x-auto max-h-[250px] overflow-y-auto border border-[#E2E8F0] rounded-md">
@@ -370,13 +396,15 @@ export const PinPlannerView: React.FC<PinPlannerViewProps> = ({ project, onUpdat
                           />
                         </td>
                         <td className="py-1.5 px-2">
-                          <input
-                            type="text"
+                          <BoardPinSelect
+                            revision={project.boardRevision}
                             value={pin.physicalPin}
-                            onChange={(e) =>
-                              handlePinFieldChange(pin.id, 'physicalPin', e.target.value.toUpperCase())
+                            compact
+                            ariaLabel={`Pin location for ${pin.signalName}`}
+                            onChange={(nextPin) =>
+                              handlePinFieldChange(pin.id, 'physicalPin', nextPin)
                             }
-                            className="w-12 rounded border border-transparent hover:border-[#DCE0E4] focus:border-[#00979D] focus:outline-none px-1 py-0.5 font-mono text-xs font-semibold text-slate-800 bg-transparent"
+                            className="w-[148px] rounded border border-transparent hover:border-[#DCE0E4] focus:border-[#00979D] focus:outline-none px-1 py-0.5 font-mono text-[11px] font-semibold text-slate-800 bg-transparent"
                           />
                         </td>
                         <td className="py-1.5 px-2">

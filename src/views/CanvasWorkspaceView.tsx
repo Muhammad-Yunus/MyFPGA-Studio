@@ -75,10 +75,11 @@ import {
 import { HardwareSymbol } from '../components/HardwareSymbol';
 import { VerilogCodeEditor } from '../components/VerilogCodeEditor';
 import { CreateIpBlockModal } from '../components/CreateIpBlockModal';
+import { BoardPinSelect } from '../components/BoardPinSelect';
 import {
   BOARD_PIN_BLOCK_IDS,
+  describePinLocation,
   ensurePinForAddedNode,
-  getAllBoardPinChoices,
   getLinkedPinBindingsForNode,
   removePinsForDeletedNode,
   resolveLiveNodeHeader,
@@ -2220,14 +2221,6 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                 </div>
               )}
 
-              <datalist id="ecp5-board-pin-options">
-                {getAllBoardPinChoices(project.boardRevision).map((opt) => (
-                  <option key={opt.pin} value={opt.pin}>
-                    {opt.label}
-                  </option>
-                ))}
-              </datalist>
-
               {(inspectedNode.blockId === 'board_colorlight_5a75e' ||
                 inspectedNode.blockId === 'j19_inputs' ||
                 inspectedNode.blockId === 'j20_outputs' ||
@@ -2240,37 +2233,40 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                     {getLinkedPinBindingsForNode(inspectedNode, project.pins).map((binding) => (
                       <div
                         key={binding.portId}
-                        className="flex items-center justify-between gap-2 rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5"
+                        className="rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-2 space-y-1.5"
                       >
-                        <div className="min-w-0">
-                          <div className="font-mono text-[11px] font-medium text-slate-800 truncate">
-                            {binding.label}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-mono text-[11px] font-medium text-slate-800 truncate">
+                              {binding.label}
+                            </div>
+                            <div className="text-[10px] text-slate-500 truncate">
+                              {binding.pin ? `${binding.pin.signalName} · ${binding.pin.bufferType}` : 'Unassigned'}
+                            </div>
                           </div>
-                          <div className="text-[10px] text-slate-500 truncate">
-                            {binding.pin ? `${binding.pin.signalName} · ${binding.pin.bufferType}` : 'Unassigned'}
-                          </div>
+                          {(!binding.pin || inspectedNode.blockId === 'hub75_j1_output') && (
+                            <span className="font-mono text-[11px] font-semibold text-slate-700 shrink-0">
+                              {binding.pin ? binding.pin.physicalPin : '—'}
+                            </span>
+                          )}
                         </div>
-                        {binding.pin && inspectedNode.blockId !== 'hub75_j1_output' ? (
-                          <input
-                            type="text"
-                            list="ecp5-board-pin-options"
+                        {binding.pin && inspectedNode.blockId !== 'hub75_j1_output' && (
+                          <BoardPinSelect
+                            revision={project.boardRevision}
                             value={binding.pin.physicalPin}
-                            onChange={(e) =>
+                            ariaLabel={`Select physical pin for ${binding.label}`}
+                            onChange={(nextPin) =>
                               onUpdateProject((p) =>
                                 updatePinAssignmentSynced(
                                   p,
                                   binding.pin!.id,
                                   'physicalPin',
-                                  e.target.value.toUpperCase()
+                                  nextPin
                                 )
                               )
                             }
-                            className="w-16 rounded border border-[#DCE0E4] bg-white px-1.5 py-0.5 text-center font-mono text-[11.5px] font-semibold text-slate-900 focus:border-[#00979D] focus:outline-none"
+                            className="w-full rounded border border-[#DCE0E4] bg-white px-2 py-1 font-mono text-[11px] text-slate-900 focus:border-[#00979D] focus:outline-none"
                           />
-                        ) : (
-                          <span className="font-mono text-[11px] font-semibold text-slate-700">
-                            {binding.pin ? binding.pin.physicalPin : '—'}
-                          </span>
                         )}
                       </div>
                     ))}
@@ -2335,11 +2331,28 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                             />
                             <span>{Boolean(curVal) ? 'Enabled (1)' : 'Disabled (0)'}</span>
                           </label>
-                        ) : param.options ? (
+                        ) : isSyncedPinParam ? (
+                          <div className="space-y-1">
+                            <BoardPinSelect
+                              revision={project.boardRevision}
+                              value={String(curVal)}
+                              ariaLabel={`Select physical pin for ${inspectedNode.instanceName}`}
+                              onChange={(nextPin) =>
+                                onUpdateProject((p) =>
+                                  updateNodePinSynced(p, inspectedNode.id, { pin: nextPin })
+                                )
+                              }
+                            />
+                            <div className="text-[10.5px] font-medium text-[#007B80]">
+                              Location: {describePinLocation(project.boardRevision, String(curVal))}
+                            </div>
+                          </div>
+                        ) : param.options && param.options.length > 0 ? (
                           <select
                             value={String(curVal)}
                             onChange={(e) => {
-                              const val = e.target.value;
+                              const raw = e.target.value;
+                              const val = param.type === 'number' ? Number(raw) : raw;
                               onUpdateProject((p) => ({
                                 ...p,
                                 nodes: p.nodes.map((n) => {
@@ -2360,31 +2373,29 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                                 }),
                               }));
                             }}
-                            className="w-full rounded border border-[#DCE0E4] bg-white px-2 py-1 font-mono text-xs"
+                            className="w-full rounded border border-[#DCE0E4] bg-white px-2 py-1 font-mono text-xs text-slate-800 focus:border-[#00979D] focus:outline-none"
                           >
+                            {!param.options.includes(String(curVal)) && String(curVal) !== '' && (
+                              <option value={String(curVal)}>
+                                {String(curVal)} (Custom)
+                              </option>
+                            )}
                             {param.options.map((opt) => (
                               <option key={opt} value={opt}>
-                                {opt}
+                                {param.optionLabels?.[opt] || opt}
                               </option>
                             ))}
                           </select>
                         ) : (
                           <input
                             type={param.type === 'number' ? 'number' : 'text'}
-                            list={isSyncedPinParam ? 'ecp5-board-pin-options' : undefined}
                             value={String(curVal)}
                             onChange={(e) => {
                               const val =
                                 param.type === 'number'
                                   ? Number(e.target.value)
-                                  : isSyncedPinParam
-                                  ? e.target.value.toUpperCase()
                                   : e.target.value;
-                              if (isSyncedPinParam) {
-                                onUpdateProject((p) =>
-                                  updateNodePinSynced(p, inspectedNode.id, { pin: String(val) })
-                                );
-                              } else if (isSyncedSigParam) {
+                              if (isSyncedSigParam) {
                                 onUpdateProject((p) =>
                                   updateNodePinSynced(p, inspectedNode.id, { signal: String(val) })
                                 );
