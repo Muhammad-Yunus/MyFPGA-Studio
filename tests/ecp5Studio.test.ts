@@ -1514,10 +1514,10 @@ describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
     expect(byId('dff-1').y).toBe(byId('dff-2').y);
     expect(byId('dff-2').y).toBe(byId('dff-3').y);
     expect(byId('dff-3').y).toBe(byId('not-0').y);
-    expect(byId('dff-1').x - byId('dff-0').x).toBeGreaterThanOrEqual(SCHEMATIC_COL_STEP);
+    expect(byId('dff-1').x - byId('dff-0').x).toBeGreaterThanOrEqual(SCHEMATIC_NODE_WIDTH + SCHEMATIC_PORT_STUB_LEN * 2 + 80);
     // Constant sits horizontally aligned directly left of its target
     expect(byId('const-500').y).toBe(byId('hb-0').y);
-    expect(byId('hb-0').x - byId('const-500').x).toBeGreaterThanOrEqual(SCHEMATIC_COL_STEP);
+    expect(byId('hb-0').x - byId('const-500').x).toBeGreaterThanOrEqual(SCHEMATIC_NODE_WIDTH + SCHEMATIC_PORT_STUB_LEN * 2 + 80);
 
     // Imported layout routes cleanly with zero block crossings & zero overlaps
     const { rects, wires } = buildRouterInputsFromProject(proj);
@@ -1642,5 +1642,86 @@ describe('Vivado-Grade Net-Aware Orthogonal Wire Router', () => {
     expect(unconnected.blocked).toBe(true);
     expect(unconnected.x).toBe(400);
     expect(unconnected.violation?.requiredGap).toBe(60);
+  });
+
+  it('lays out 05. Multiplexer 2-1.ice compactly with strict left-to-right flow, symmetric gates, and zero routing violations', () => {
+    const muxIce = JSON.stringify({
+      version: '1.2',
+      package: { name: '05. Multiplexer 2-1', version: '1.0', description: 'Mux 2:1 implemented with logic gates' },
+      design: {
+        board: 'alhambra-ii',
+        graph: {
+          blocks: [
+            { id: 'in-btn', type: 'basic.input', data: { name: 'PUSHBUTTON', pins: [{ index: '0', name: 'SW1', value: '0' }], virtual: false }, position: { x: -40, y: 120 } },
+            { id: 'btn-tic', type: 'btntic', data: {}, position: { x: 140, y: 100 } },
+            { id: 'tff', type: 'tff', data: {}, position: { x: 340, y: 100 } },
+            { id: 'not', type: 'not', data: {}, position: { x: 540, y: 310 } },
+            { id: 'const-500', type: 'basic.constant', data: { name: '500', value: '500', local: false }, position: { x: 220, y: 270 } },
+            { id: 'hb', type: 'hearttic', data: {}, position: { x: 200, y: 400 } },
+            { id: 'bit-1', type: 'bit1', data: {}, position: { x: 200, y: 540 } },
+            { id: 'and-1', type: 'and', data: {}, position: { x: 700, y: 360 } },
+            { id: 'and-2', type: 'and', data: {}, position: { x: 700, y: 520 } },
+            { id: 'or-1', type: 'or', data: {}, position: { x: 880, y: 440 } },
+            { id: 'out-led', type: 'basic.output', data: { name: 'LED', pins: [{ index: '0', name: 'LED0', value: '0' }], virtual: false }, position: { x: 1060, y: 440 } },
+          ],
+          wires: [
+            { source: { block: 'in-btn', port: 'out' }, target: { block: 'btn-tic', port: 'pin' } },
+            { source: { block: 'btn-tic', port: 'Press' }, target: { block: 'tff', port: 't' } },
+            { source: { block: 'tff', port: 'q' }, target: { block: 'not', port: 'a' } },
+            { source: { block: 'tff', port: 'q' }, target: { block: 'and-2', port: 'b' } },
+            { source: { block: 'not', port: 'q' }, target: { block: 'and-1', port: 'a' } },
+            { source: { block: 'const-500', port: 'constant-out' }, target: { block: 'hb', port: 'ms' } },
+            { source: { block: 'hb', port: 'out' }, target: { block: 'and-1', port: 'b' } },
+            { source: { block: 'bit-1', port: 'out' }, target: { block: 'and-2', port: 'a' } },
+            { source: { block: 'and-1', port: 'out' }, target: { block: 'or-1', port: 'a' } },
+            { source: { block: 'and-2', port: 'out' }, target: { block: 'or-1', port: 'b' } },
+            { source: { block: 'or-1', port: 'out' }, target: { block: 'out-led', port: 'in' } },
+          ],
+        },
+      },
+      dependencies: {
+        btntic: { package: { name: 'Button-tic' }, design: { graph: { blocks: [{ id: 'p1', type: 'basic.input', data: { name: 'clk' } }, { id: 'p2', type: 'basic.input', data: { name: 'pin' } }, { id: 'p3', type: 'basic.output', data: { name: 'Press' } }, { id: 'c1', type: 'basic.code', data: { ports: { in: [{ name: 'clk' }, { name: 'pin' }], out: [{ name: 'Press' }] }, code: 'assign Press = pin;' } }], wires: [] } } },
+        tff: { package: { name: 'TFF-verilog' }, design: { graph: { blocks: [{ id: 'p1', type: 'basic.input', data: { name: 'clk' } }, { id: 'p2', type: 'basic.input', data: { name: 't' } }, { id: 'p3', type: 'basic.output', data: { name: 'q' } }, { id: 'c1', type: 'basic.code', data: { ports: { in: [{ name: 'clk' }, { name: 't' }], out: [{ name: 'q' }] }, code: 'always @(posedge clk) if (t) q <= ~q;' } }], wires: [] } } },
+        not: { package: { name: 'NOT' }, design: { graph: { blocks: [{ id: 'p1', type: 'basic.input', data: { name: 'a' } }, { id: 'p2', type: 'basic.output', data: { name: 'q' } }, { id: 'c1', type: 'basic.code', data: { ports: { in: [{ name: 'a' }], out: [{ name: 'q' }] }, code: 'assign q = ~a;' } }], wires: [] } } },
+        hearttic: { package: { name: 'Simplified-Heart-tic-ms-32bits' }, design: { graph: { blocks: [{ id: 'p1', type: 'basic.input', data: { name: 'clk' } }, { id: 'p2', type: 'basic.constant', data: { name: 'ms', value: '500' } }, { id: 'p3', type: 'basic.output', data: { name: 'out' } }, { id: 'c1', type: 'basic.code', data: { ports: { in: [{ name: 'clk' }], out: [{ name: 'out' }] }, params: [{ name: 'ms' }], code: 'assign out = clk;' } }], wires: [] } } },
+        bit1: { package: { name: 'Bit-1' }, design: { graph: { blocks: [{ id: 'p1', type: 'basic.output', data: { name: 'out' } }, { id: 'c1', type: 'basic.code', data: { ports: { in: [], out: [{ name: 'out' }] }, code: "assign out = 1'b1;" } }], wires: [] } } },
+        and: { package: { name: 'AND' }, design: { graph: { blocks: [{ id: 'p1', type: 'basic.input', data: { name: 'a' } }, { id: 'p2', type: 'basic.input', data: { name: 'b' } }, { id: 'p3', type: 'basic.output', data: { name: 'out' } }, { id: 'c1', type: 'basic.code', data: { ports: { in: [{ name: 'a' }, { name: 'b' }], out: [{ name: 'out' }] }, code: 'assign out = a & b;' } }], wires: [] } } },
+        or: { package: { name: 'OR' }, design: { graph: { blocks: [{ id: 'p1', type: 'basic.input', data: { name: 'a' } }, { id: 'p2', type: 'basic.input', data: { name: 'b' } }, { id: 'p3', type: 'basic.output', data: { name: 'out' } }, { id: 'c1', type: 'basic.code', data: { ports: { in: [{ name: 'a' }, { name: 'b' }], out: [{ name: 'out' }] }, code: 'assign out = a | b;' } }], wires: [] } } },
+      },
+    });
+    const parsed = parseIceFile('05. Multiplexer 2-1.ice', muxIce);
+    const report = migrateIceToEcp5WithReport(parsed, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    });
+    const proj = report.project;
+    const byId = (id: string) => proj.nodes.find((n) => n.id === id)!;
+
+    // Strict left-to-right forward progression (zero backward U-turns on dataflow)
+    expect(byId('in-btn').x).toBeLessThan(byId('btn-tic').x);
+    expect(byId('btn-tic').x).toBeLessThan(byId('tff').x);
+    expect(byId('tff').x).toBeLessThan(byId('not').x);
+    expect(byId('not').x).toBeLessThan(byId('and-1').x);
+    expect(byId('and-1').x).toBeLessThan(byId('or-1').x);
+    expect(byId('or-1').x).toBeLessThan(byId('out-led').x);
+    // ALAP right-packing keeps AND_1 & AND_2 aligned and feeder chains adjacent
+    expect(byId('and-1').x).toBe(byId('and-2').x);
+    expect(byId('const-500').x).toBeLessThan(byId('hb').x);
+    expect(byId('hb').x).toBe(byId('not').x);
+    expect(byId('bit-1').x).toBe(byId('not').x);
+    // Preserve vertical branch order and symmetric gate centering
+    expect(byId('and-1').y).toBeLessThan(byId('and-2').y);
+    expect(byId('in-btn').y).toBe(byId('btn-tic').y);
+    expect(byId('btn-tic').y).toBe(byId('tff').y);
+    expect(byId('tff').y).toBe(byId('not').y);
+    expect(byId('const-500').y).toBe(byId('hb').y);
+    expect(byId('or-1').y).toBe(byId('out-led').y);
+    expect(byId('or-1').y).toBe((byId('and-1').y + byId('and-2').y) / 2);
+    expect(byId('and-1').y).toBe((byId('not').y + byId('hb').y) / 2);
+
+    const { rects, wires } = buildRouterInputsFromProject(proj);
+    assertValidRouting('imported_mux_2_1 [ON]', wires, rects, true);
   });
 });

@@ -22,6 +22,10 @@ import {
 import {
   SCHEMATIC_COL_STEP,
   SCHEMATIC_GRID_SIZE,
+  SCHEMATIC_NODE_WIDTH,
+  SCHEMATIC_PORT_STUB_LEN,
+  computeMinCorridorGap,
+  getSchematicNodeHeight,
   snapToSchematicGrid,
 } from './wireRouter';
 
@@ -1035,8 +1039,7 @@ function snapToGrid(value: number, grid = SCHEMATIC_GRID_SIZE): number {
 
 /**
  * Aligns nodes into crisp horizontal bands (matching Icestudio visual rows)
- * snapped to the 20px canvas grid with 480px column steps (6 exact 20px grid
- * routing tracks between 300px blocks + 20px stubs) and >=220px vertical band spacing.
+ * snapped to the 20px canvas grid prior to topology refinement.
  */
 function spreadOverlappingNodes(nodes: CanvasNode[]): void {
   if (nodes.length === 0) return;
@@ -1075,6 +1078,449 @@ function spreadOverlappingNodes(nodes: CanvasNode[]): void {
       prevX = n.x;
     }
     prevBandY = targetY;
+  }
+}
+
+const IMPORT_GLOBAL_CTRL_REGEX = /^(clk|clka|clkb|clock|clk_in|clk_25m|clk_50m|rst|rst_n|reset|resetn|load|tic|en|ce)$/i;
+
+/**
+ * Topology-aware schematic refiner for imported Icestudio (.ice) graphs.
+ * Preserves the original top/middle/bottom spatial flow while:
+ *  - Assigning strict forward left-to-right columns so dependent gates (e.g. TFF -> NOT)
+ *    never sit directly underneath their driver and cause backward U-turn loops.
+ *  - Right-packing leaf sources/constants (e.g. Bit-1 -> AND, CONST 500 -> Heartbeat)
+ *    adjacent to their consumers for short 0-bend wires.
+ *  - Centering merge gates (e.g. AND, OR) between their inputs and aligning single-input
+ *    chains straight horizontally.
+ *  - Spacing columns adaptively using computeMinCorridorGap() on the exact 20px grid.
+ */
+function refineImportedIceLayout(nodes: CanvasNode[], wires: CanvasWire[]): void {
+  if (nodes.length === 0) return;
+
+  const nodeMap = new Map<string, CanvasNode>();
+  const origX = new Map<string, number>();
+  const origY = new Map<string, number>();
+  const heightOf = new Map<string, number>();
+
+  for (const n of nodes) {
+    nodeMap.set(n.id, n);
+    origX.set(n.id, n.x);
+    origY.set(n.id, n.y);
+    const ports = n.portsOverride || [];
+    const ins = ports.filter((p) => p.direction === 'input' || p.direction === 'inout').length;
+    const outs = ports.filter((p) => p.direction === 'output' || p.direction === 'inout').length;
+    heightOf.set(n.id, getSchematicNodeHeight(ins, outs));
+  }
+
+  const validWires = wires.filter(
+    (w) => w.sourceNodeId !== w.targetNodeId && nodeMap.has(w.sourceNodeId) && nodeMap.has(w.targetNodeId)
+  );
+  if (validWires.length === 0) {
+    spreadOverlappingNodes(nodes);
+    return;
+  }
+
+  const outDeg = new Map<string, number>();
+  for (const w of validWires) outDeg.set(w.sourceNodeId, (outDeg.get(w.sourceNodeId) || 0) + 1);
+
+  const isGlobalClockSource = (n: CanvasNode): boolean =>
+    n.id === 'ice-sys-clk' ||
+    n.id === 'ice-sys-pll' ||
+    (n.blockId === 'ice_input_pin' && Boolean(n.parameterValues?.CLOCK));
+
+  const isCtrlFanoutEdge = (w: CanvasWire): boolean => {
+    const src = nodeMap.get(w.sourceNodeId)!;
+    if (isGlobalClockSource(src)) return true;
+    const deg = outDeg.get(w.sourceNodeId) || 0;
+    return deg >= 3 && IMPORT_GLOBAL_CTRL_REGEX.test(w.targetPortId);
+  };
+
+  // Partition forward dataflow edges vs global clock/control fanout edges
+  const outData = new Map<string, CanvasWire[]>();
+  const inData = new Map<string, CanvasWire[]>();
+  const inDataDeg = new Map<string, number>();
+  nodes.forEach((n) => {
+    outData.set(n.id, []);
+    inData.set(n.id, []);
+    inDataDeg.set(n.id, 0);
+  });
+
+  for (const w of validWires) {
+    if (isCtrlFanoutEdge(w)) continue;
+    outData.get(w.sourceNodeId)!.push(w);
+    inData.get(w.targetNodeId)!.push(w);
+    inDataDeg.set(w.targetNodeId, (inDataDeg.get(w.targetNodeId) || 0) + 1);
+  }
+
+  // Sort outgoing edges to follow original Icestudio left-to-right flow
+  for (const n of nodes) {
+    const sx = origX.get(n.id)!;
+    outData.get(n.id)!.sort((wa, wb) => {
+      const aFwd = origX.get(wa.targetNodeId)! >= sx ? 0 : 1;
+      const bFwd = origX.get(wb.targetNodeId)! >= sx ? 0 : 1;
+      if (aFwd !== bFwd) return aFwd - bFwd;
+      const dx = origX.get(wa.targetNodeId)! - origX.get(wb.targetNodeId)!;
+      if (Math.abs(dx) > 10) return dx;
+      return origY.get(wa.targetNodeId)! - origY.get(wb.targetNodeId)!;
+    });
+  }
+
+  // 1. Cycle-safe DFS on dataflow edges (breaks sequential ring feedback cleanly at back-edge)
+  const backEdgeTargets = new Set<string>();
+  const hasAnyBackEdge = new Set<string>();
+  for (const w of validWires) {
+    if (isCtrlFanoutEdge(w)) continue;
+    if (origX.get(w.sourceNodeId)! > origX.get(w.targetNodeId)! + 20) {
+      backEdgeTargets.add(w.targetNodeId);
+    }
+  }
+
+  const visitState = new Map<string, 0 | 1 | 2>();
+  nodes.forEach((n) => visitState.set(n.id, 0));
+  const dagOut = new Map<string, string[]>();
+  const dagIn = new Map<string, string[]>();
+  nodes.forEach((n) => {
+    dagOut.set(n.id, []);
+    dagIn.set(n.id, []);
+  });
+
+  const canReach = (fromId: string, toId: string): boolean => {
+    if (fromId === toId) return true;
+    const seen = new Set<string>([fromId]);
+    const st = [fromId];
+    while (st.length > 0) {
+      const cur = st.pop()!;
+      for (const nxt of dagOut.get(cur) || []) {
+        if (nxt === toId) return true;
+        if (!seen.has(nxt)) {
+          seen.add(nxt);
+          st.push(nxt);
+        }
+      }
+    }
+    return false;
+  };
+
+  const dfsOrder = [...nodes].sort((a, b) => {
+    const aBack = backEdgeTargets.has(a.id) ? 0 : 1;
+    const bBack = backEdgeTargets.has(b.id) ? 0 : 1;
+    const aZero = (inDataDeg.get(a.id) || 0) === 0 ? 0 : 1;
+    const bZero = (inDataDeg.get(b.id) || 0) === 0 ? 0 : 1;
+    if (aZero !== bZero) return aZero - bZero;
+    if (aBack !== bBack) return aBack - bBack;
+    const dx = origX.get(a.id)! - origX.get(b.id)!;
+    if (Math.abs(dx) > 10) return dx;
+    return origY.get(a.id)! - origY.get(b.id)!;
+  });
+
+  const edgeKeySet = new Set<string>();
+  const dagEdges: Array<{ source: string; target: string }> = [];
+
+  const dfs = (u: string) => {
+    visitState.set(u, 1);
+    for (const w of outData.get(u) || []) {
+      const v = w.targetNodeId;
+      const st = visitState.get(v);
+      if (st === 1) {
+        hasAnyBackEdge.add(v);
+        continue;
+      }
+      const ek = `${u}->${v}`;
+      if (!edgeKeySet.has(ek) && !canReach(v, u)) {
+        edgeKeySet.add(ek);
+        dagEdges.push({ source: u, target: v });
+        dagOut.get(u)!.push(v);
+        dagIn.get(v)!.push(u);
+      }
+      if (st === 0) dfs(v);
+    }
+    visitState.set(u, 2);
+  };
+
+  for (const n of dfsOrder) {
+    if ((inDataDeg.get(n.id) || 0) === 0 && visitState.get(n.id) === 0) dfs(n.id);
+  }
+  for (const n of dfsOrder) {
+    if (backEdgeTargets.has(n.id) && visitState.get(n.id) === 0) dfs(n.id);
+  }
+  for (const n of dfsOrder) {
+    if (visitState.get(n.id) === 0) dfs(n.id);
+  }
+
+  // 2. Longest-path topological rank assignment on data DAG (strict forward flow, zero U-turns)
+  const rank = new Map<string, number>();
+  nodes.forEach((n) => rank.set(n.id, 0));
+  for (let pass = 0; pass < nodes.length; pass++) {
+    let changed = false;
+    for (const e of dagEdges) {
+      const needed = (rank.get(e.source) ?? 0) + 1;
+      if ((rank.get(e.target) ?? 0) < needed) {
+        rank.set(e.target, needed);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Right-pack nodes with topological slack directly left of their earliest consumer (ALAP)
+  // in reverse order so multi-stage feeder chains (e.g. CONST 500 -> Heartbeat -> AND_1)
+  // and slack branches (e.g. Bit-1 -> AND_2 -> OR) stay compact with zero extra column crossings.
+  for (let pass = 0; pass < nodes.length; pass++) {
+    let changed = false;
+    for (const n of nodes) {
+      if (isGlobalClockSource(n) || hasAnyBackEdge.has(n.id)) continue;
+      const outs = dagOut.get(n.id) || [];
+      if (outs.length === 0) continue;
+      const minChildRank = Math.min(...outs.map((tid) => rank.get(tid) ?? 1));
+      const targetRank = Math.max(0, minChildRank - 1);
+      if (targetRank > (rank.get(n.id) ?? 0)) {
+        rank.set(n.id, targetRank);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Ensure implicit global clock / PLL sit cleanly left of all their consumers
+  const sysClk = nodes.find((n) => n.id === 'ice-sys-clk');
+  const sysPll = nodes.find((n) => n.id === 'ice-sys-pll');
+  if (sysClk) {
+    const clkConsumers = validWires
+      .filter((w) => w.sourceNodeId === sysClk.id && w.targetNodeId !== 'ice-sys-pll')
+      .map((w) => w.targetNodeId);
+    if (sysPll) {
+      const pllConsumers = validWires
+        .filter((w) => w.sourceNodeId === sysPll.id)
+        .map((w) => w.targetNodeId);
+      const minCons = pllConsumers.length > 0 ? Math.min(...pllConsumers.map((id) => rank.get(id) ?? 2)) : 2;
+      if (minCons < 2) {
+        const shift = 2 - minCons;
+        for (const n of nodes) {
+          if (n.id !== sysClk.id && n.id !== sysPll.id) rank.set(n.id, (rank.get(n.id) ?? 0) + shift);
+        }
+      }
+      rank.set(sysPll.id, 1);
+      rank.set(sysClk.id, 0);
+    } else if (clkConsumers.length > 0) {
+      const minCons = Math.min(...clkConsumers.map((id) => rank.get(id) ?? 1));
+      if (minCons < 1) {
+        const shift = 1 - minCons;
+        for (const n of nodes) {
+          if (n.id !== sysClk.id) rank.set(n.id, (rank.get(n.id) ?? 0) + shift);
+        }
+      }
+      rank.set(sysClk.id, 0);
+    }
+  }
+
+  // Normalize ranks to dense consecutive integers 0..totalCols-1
+  const distinctRanks = Array.from(new Set(nodes.map((n) => rank.get(n.id) ?? 0))).sort((a, b) => a - b);
+  const denseRank = new Map<number, number>();
+  distinctRanks.forEach((r, i) => denseRank.set(r, i));
+  nodes.forEach((n) => rank.set(n.id, denseRank.get(rank.get(n.id) ?? 0) ?? 0));
+  const totalCols = distinctRanks.length;
+
+  // 3. Adaptive compact column X coordinates honoring computeMinCorridorGap()
+  const colX: number[] = new Array(totalCols).fill(40);
+  const baseGap = SCHEMATIC_PORT_STUB_LEN * 2 + SCHEMATIC_GRID_SIZE * 4; // 120px compact gap (step = 420px)
+  const medGap = SCHEMATIC_PORT_STUB_LEN * 2 + SCHEMATIC_GRID_SIZE * 5; // 140px gap (step = 440px)
+  const denseGap = SCHEMATIC_COL_STEP - SCHEMATIC_NODE_WIDTH; // 180px gap (step = 480px)
+
+  for (let c = 0; c < totalCols - 1; c++) {
+    const crossingNets = new Set<string>();
+    for (const w of validWires) {
+      const sr = rank.get(w.sourceNodeId) ?? 0;
+      const tr = rank.get(w.targetNodeId) ?? 0;
+      if (Math.min(sr, tr) <= c && Math.max(sr, tr) > c) {
+        crossingNets.add(`${w.sourceNodeId}:${w.sourcePortId}`);
+      }
+    }
+    const cnt = crossingNets.size;
+    const minReq = computeMinCorridorGap(cnt);
+    const desired = cnt >= 5 ? denseGap : cnt >= 3 ? medGap : baseGap;
+    const gap = Math.max(desired, minReq);
+    colX[c + 1] = snapToGrid(colX[c] + SCHEMATIC_NODE_WIDTH + gap);
+  }
+
+  for (const n of nodes) {
+    n.x = colX[rank.get(n.id) ?? 0];
+  }
+
+  // 4. Preserve horizontal sibling rows from original Icestudio Y (e.g. DFF0..3 + NOT, LED0..3)
+  const colBuckets: CanvasNode[][] = Array.from({ length: totalCols }, () => []);
+  for (const n of nodes) colBuckets[rank.get(n.id) ?? 0].push(n);
+
+  // Order nodes inside each column top-to-bottom matching original Icestudio vertical intent
+  for (let c = 0; c < totalCols; c++) {
+    colBuckets[c].sort((a, b) => {
+      const dy = origY.get(a.id)! - origY.get(b.id)!;
+      if (Math.abs(dy) > 10) return dy;
+      return a.id.localeCompare(b.id);
+    });
+  }
+
+  // Group real data nodes that were originally aligned on the same horizontal Icestudio Y band
+  // (exclude synthetic global clock/PLL sources so they never hijack a data spine row like PUSHBUTTON -> Button-tic -> TFF)
+  const sortedByOrigY = nodes
+    .filter((n) => !isGlobalClockSource(n))
+    .sort((a, b) => origY.get(a.id)! - origY.get(b.id)!);
+  const origBands: CanvasNode[][] = [];
+  for (const n of sortedByOrigY) {
+    const last = origBands[origBands.length - 1];
+    if (last && Math.abs(origY.get(n.id)! - origY.get(last[0].id)!) <= 40) {
+      last.push(n);
+    } else {
+      origBands.push([n]);
+    }
+  }
+  const siblingBandOf = new Map<string, number>();
+  origBands.forEach((b, bi) => {
+    if (b.length >= 2) b.forEach((n) => siblingBandOf.set(n.id, bi));
+  });
+
+  // Check if a horizontal band represents a real sequential/parallel spine (>= 3 sibling nodes in distinct cols)
+  const isStrongSpineBand = new Set<number>();
+  origBands.forEach((b, bi) => {
+    const distinctCols = new Set(b.map((n) => rank.get(n.id) ?? 0)).size;
+    if (distinctCols >= 3) isStrongSpineBand.add(bi);
+  });
+
+  // Assign clean initial Y coordinates compressed vertically (compact 60px gap between stacked nodes)
+  const MIN_NODE_GAP_Y = 60;
+  const curY = new Map<string, number>();
+  for (const n of nodes) curY.set(n.id, origY.get(n.id)!);
+
+  // De-overlap each column while preserving original Icestudio top-to-bottom intent
+  // (prevents branches like AND_2 from inverting above AND_1 and crossing wires).
+  const deoverlapColumn = (col: CanvasNode[], preserveOrigOrder = true) => {
+    if (col.length === 0) return;
+    col.sort((a, b) => {
+      if (preserveOrigOrder) {
+        const dyOrig = origY.get(a.id)! - origY.get(b.id)!;
+        if (Math.abs(dyOrig) > 10) return dyOrig;
+      }
+      const da = curY.get(a.id)!;
+      const db = curY.get(b.id)!;
+      if (Math.abs(da - db) > 4) return da - db;
+      return origY.get(a.id)! - origY.get(b.id)!;
+    });
+    for (let i = 1; i < col.length; i++) {
+      const prev = col[i - 1];
+      const curr = col[i];
+      const minY = curY.get(prev.id)! + (heightOf.get(prev.id) ?? 140) + MIN_NODE_GAP_Y;
+      if (curY.get(curr.id)! < minY) {
+        curY.set(curr.id, snapToGrid(minY));
+      }
+    }
+  };
+
+  // Compress raw vertical band gaps first so disconnected rows don't leave huge empty space
+  const distinctBandCenters: Array<{ nodes: CanvasNode[]; avgY: number }> = origBands.map((b) => ({
+    nodes: b,
+    avgY: b.reduce((s, n) => s + origY.get(n.id)!, 0) / b.length,
+  }));
+  let compactY = 40;
+  let prevBandBottom = -Infinity;
+  for (const band of distinctBandCenters) {
+    const maxH = Math.max(...band.nodes.map((n) => heightOf.get(n.id) ?? 140));
+    const y = prevBandBottom === -Infinity ? compactY : snapToGrid(prevBandBottom + 60);
+    for (const n of band.nodes) curY.set(n.id, y);
+    prevBandBottom = y + maxH;
+  }
+
+  // Backward pass helper: pull leaf sources, constants, and constant-fed single-output generators (like Heartbeat)
+  const isCompactFeeder = (n: CanvasNode): boolean => {
+    const ins = dagIn.get(n.id) || [];
+    if (ins.length === 0 || n.blockId === 'ice_constant') return true;
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    return ins.every((pid) => {
+      const p = byId.get(pid);
+      return p !== undefined && (p.blockId === 'ice_constant' || (dagIn.get(pid) || []).length === 0);
+    });
+  };
+
+  // Iterative bend-minimizing alignment passes (left-to-right centering + right-to-left leaf/feeder pull)
+  for (let iter = 0; iter < 5; iter++) {
+    // Forward pass: align single-input nodes straight with their driver; center merge gates between inputs
+    for (let c = 1; c < totalCols; c++) {
+      const col = colBuckets[c];
+      for (const n of col) {
+        const bi = siblingBandOf.get(n.id);
+        if (bi !== undefined && isStrongSpineBand.has(bi)) continue; // keep horizontal spine/LED rows dead flat!
+        const drivers = (dagIn.get(n.id) || []).filter((pid) => (rank.get(pid) ?? 0) < c);
+        if (drivers.length === 1) {
+          curY.set(n.id, snapToGrid(curY.get(drivers[0])!));
+        } else if (drivers.length >= 2) {
+          const avg = drivers.reduce((s, pid) => s + curY.get(pid)!, 0) / drivers.length;
+          curY.set(n.id, snapToGrid(avg));
+        }
+      }
+      deoverlapColumn(col, true);
+    }
+
+    // Backward pass: align single-output leaf sources / constants / constant-fed generators with their consumer
+    for (let c = totalCols - 2; c >= 0; c--) {
+      const col = colBuckets[c];
+      for (const n of col) {
+        const bi = siblingBandOf.get(n.id);
+        if (bi !== undefined && isStrongSpineBand.has(bi)) continue;
+        if (isGlobalClockSource(n)) continue;
+        const outs = (dagOut.get(n.id) || []).filter((tid) => (rank.get(tid) ?? 0) > c);
+        if (outs.length === 1 && isCompactFeeder(n)) {
+          curY.set(n.id, snapToGrid(curY.get(outs[0])!));
+        }
+      }
+      deoverlapColumn(col, true);
+    }
+  }
+
+  // Re-lock strong horizontal spine bands (e.g. DFF0..3 + NOT, LED0..3) to exact shared Y baseline
+  origBands.forEach((b, bi) => {
+    if (!isStrongSpineBand.has(bi)) return;
+    const avg = snapToGrid(b.reduce((s, n) => s + curY.get(n.id)!, 0) / b.length);
+    for (const n of b) curY.set(n.id, avg);
+  });
+
+  // Final de-overlap keeping strong spine nodes anchored at their baseline
+  // (synthetic global clock/PLL sources yield below spine nodes so input pins stay flat on the spine row)
+  for (let c = 0; c < totalCols; c++) {
+    const col = colBuckets[c];
+    if (col.length <= 1) continue;
+    col.sort((a, b) => {
+      const aClk = isGlobalClockSource(a) ? 1 : 0;
+      const bClk = isGlobalClockSource(b) ? 1 : 0;
+      const aSpine = siblingBandOf.has(a.id) && isStrongSpineBand.has(siblingBandOf.get(a.id)!);
+      const bSpine = siblingBandOf.has(b.id) && isStrongSpineBand.has(siblingBandOf.get(b.id)!);
+      if (aClk !== bClk && (aSpine || bSpine)) return aClk - bClk;
+      const da = curY.get(a.id)!;
+      const db = curY.get(b.id)!;
+      if (Math.abs(da - db) > 4) return da - db;
+      return origY.get(a.id)! - origY.get(b.id)!;
+    });
+    // Push non-spine nodes out of the way of spine nodes cleanly
+    for (let i = 1; i < col.length; i++) {
+      const prev = col[i - 1];
+      const curr = col[i];
+      const minY = curY.get(prev.id)! + (heightOf.get(prev.id) ?? 140) + MIN_NODE_GAP_Y;
+      if (curY.get(curr.id)! < minY) {
+        const prevIsSpine = siblingBandOf.has(prev.id) && isStrongSpineBand.has(siblingBandOf.get(prev.id)!);
+        const currIsSpine = siblingBandOf.has(curr.id) && isStrongSpineBand.has(siblingBandOf.get(curr.id)!);
+        if (!prevIsSpine && currIsSpine) {
+          const shiftUp = curY.get(curr.id)! - (heightOf.get(prev.id) ?? 140) - MIN_NODE_GAP_Y;
+          curY.set(prev.id, snapToGrid(shiftUp));
+        } else {
+          curY.set(curr.id, snapToGrid(minY));
+        }
+      }
+    }
+  }
+
+  // Normalize global minX = 40, minY = 40 on exact 20px grid
+  const minFinalX = Math.min(...nodes.map((n) => n.x));
+  const minFinalY = Math.min(...nodes.map((n) => curY.get(n.id)!));
+  for (const n of nodes) {
+    n.x = snapToGrid(n.x - minFinalX + 40);
+    n.y = snapToGrid(curY.get(n.id)! - minFinalY + 40);
   }
 }
 
@@ -1664,6 +2110,9 @@ export function migrateIceToEcp5WithReport(
       });
     }
   }
+
+  // Run topology-aware compact schematic refiner once ALL nodes, parameter ports, and implicit clock/PLL wires exist
+  refineImportedIceLayout(nodes, wires);
 
   // Optional HUB75 buffer LPF reservation (only if explicitly toggled by user)
   if (opts.autoLpfHub75) {
