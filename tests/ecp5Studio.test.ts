@@ -2140,4 +2140,127 @@ endmodule`,
       }
     }
   });
+
+  it('deduplicates shared submodules across ip/*.v files in 01. Blinking Fixed Led.ice (no Yosys re-definition error)', () => {
+    const rawIcePath = 'public/assets/aistudio/Paste_December_26__2026_-_8_47PM_a69163b4';
+    const rawIce = fs.readFileSync(rawIcePath, 'utf8');
+    const parsed = parseIceFile('01. Blinking Fixed Led.ice', rawIce);
+    const report = migrateIceToEcp5WithReport(parsed, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    });
+
+    const bundle = buildProjectSourceBundle(report.project);
+    const moduleOwners = new Map<string, string[]>();
+    const moduleDeclRe = /(?:^|\n)\s*module\s+([a-zA-Z_][a-zA-Z0-9_$]*)\b/g;
+
+    for (const [relPath, content] of Object.entries(bundle)) {
+      if (!relPath.endsWith('.v')) continue;
+      expect(
+        detectUnmappedIce40Primitives(content),
+        `Expected zero unmapped iCE40 primitives in ${relPath}`
+      ).toEqual([]);
+      moduleDeclRe.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = moduleDeclRe.exec(content)) !== null) {
+        const owners = moduleOwners.get(match[1]) || [];
+        owners.push(relPath);
+        moduleOwners.set(match[1], owners);
+      }
+    }
+
+    for (const [modName, owners] of moduleOwners.entries()) {
+      expect(
+        owners,
+        `Module \\${modName} should be defined exactly once, found in: ${owners.join(', ')}`
+      ).toHaveLength(1);
+    }
+
+    // Primary top-level block stays in its canonical file while parent skips duplicate copy
+    expect(moduleOwners.get('tff_verilog')).toEqual(['ip/tff_verilog.v']);
+    expect(bundle['ip/simplified_heart_ms_32bits.v']).not.toMatch(/\bmodule\s+tff_verilog\b/);
+    expect(bundle['Makefile']).toContain('$(wildcard ip/*.v)');
+
+    const preflight = verifyProjectPreflight(report.project);
+    expect(preflight.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+    expect(preflight.passed).toBe(true);
+
+    // Edge case: a unit whose only module was already emitted by another unit must be skipped completely
+    const wrapperProject: FpgaProject = {
+      ...report.project,
+      nodes: [
+        {
+          id: 'n_parent',
+          blockId: 'ice_module',
+          instanceName: 'parent_wrap',
+          x: 0,
+          y: 0,
+          parameterValues: {},
+          customVerilog: `module parent_wrap (input wire a, output wire y);
+  shared_leaf u0 (.a(a), .y(y));
+endmodule
+
+module shared_leaf (input wire a, output wire y);
+  assign y = ~a;
+endmodule`,
+        },
+        {
+          id: 'n_leaf',
+          blockId: 'ice_module',
+          instanceName: 'shared_leaf_1',
+          x: 200,
+          y: 0,
+          parameterValues: {},
+          customVerilog: `module shared_leaf (input wire a, output wire y);
+  assign y = ~a;
+endmodule`,
+        },
+        {
+          id: 'n_dup_alias',
+          blockId: 'ice_module',
+          instanceName: 'dup_alias',
+          x: 400,
+          y: 0,
+          parameterValues: {},
+          customVerilog: `module shared_helper (input wire x, output wire z);
+  assign z = x;
+endmodule`,
+        },
+        {
+          id: 'n_parent_2',
+          blockId: 'ice_module',
+          instanceName: 'parent_wrap_2',
+          x: 600,
+          y: 0,
+          parameterValues: {},
+          customVerilog: `module parent_wrap_2 (input wire x, output wire z);
+  shared_helper u1 (.x(x), .z(z));
+endmodule
+
+module shared_helper (input wire x, output wire z);
+  assign z = x;
+endmodule`,
+        },
+      ],
+      wires: [],
+    };
+    const wrapBundle = buildProjectSourceBundle(wrapperProject);
+    const wrapOwners = new Map<string, string[]>();
+    for (const [relPath, content] of Object.entries(wrapBundle)) {
+      if (!relPath.endsWith('.v')) continue;
+      moduleDeclRe.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = moduleDeclRe.exec(content)) !== null) {
+        const owners = wrapOwners.get(match[1]) || [];
+        owners.push(relPath);
+        wrapOwners.set(match[1], owners);
+      }
+    }
+    expect(wrapOwners.get('shared_leaf')).toEqual(['ip/shared_leaf.v']);
+    expect(wrapOwners.get('shared_helper')).toEqual(['ip/shared_helper.v']);
+    expect(wrapBundle['ip/parent_wrap.v']).not.toMatch(/\bmodule\s+shared_leaf\b/);
+    expect(wrapBundle['ip/parent_wrap_2.v']).not.toMatch(/\bmodule\s+shared_helper\b/);
+  });
 });

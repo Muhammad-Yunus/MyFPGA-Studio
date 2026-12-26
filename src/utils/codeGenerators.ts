@@ -627,24 +627,58 @@ export function buildProjectSourceBundle(
   };
 
   const resolvedModules = resolveNodeModules(project, customBlocks);
+  const resolvedUnits = Array.from(resolvedModules.values());
   const emittedModuleNames = new Set<string>();
   const moduleBlockRegex = /(?:^|\n)(\s*module\s+([a-zA-Z_][a-zA-Z0-9_$]*)[\s\S]*?\bendmodule\b)/g;
 
-  for (const unit of resolvedModules.values()) {
-    const blocks: string[] = [];
+  const parsedUnits = resolvedUnits.map((unit) => {
+    const parsedBlocks: Array<{ modName: string; blockText: string }> = [];
     let match: RegExpExecArray | null;
     moduleBlockRegex.lastIndex = 0;
     while ((match = moduleBlockRegex.exec(unit.verilogCode)) !== null) {
-      const blockText = match[1].trim();
-      const modName = match[2];
-      if (!emittedModuleNames.has(modName)) {
-        emittedModuleNames.add(modName);
-        blocks.push(blockText);
+      parsedBlocks.push({
+        modName: match[2],
+        blockText: match[1].trim(),
+      });
+    }
+    return {
+      unit,
+      matchedAny: parsedBlocks.length > 0,
+      parsedBlocks,
+      keptBlocks: [] as string[],
+    };
+  });
+
+  // Pass 1: let each unit claim its own primary module so top-level blocks
+  // stay in their canonical ip/<moduleName>.v file (e.g. ip/tff_verilog.v).
+  for (const entry of parsedUnits) {
+    for (const blk of entry.parsedBlocks) {
+      if (blk.modName === entry.unit.moduleName && !emittedModuleNames.has(blk.modName)) {
+        emittedModuleNames.add(blk.modName);
+        entry.keptBlocks.push(blk.blockText);
       }
     }
-    const dedupedCode = blocks.length > 0 ? blocks.join('\n\n') : unit.verilogCode;
-    if (dedupedCode.trim()) {
-      files[unit.filename] = dedupedCode;
+  }
+
+  // Pass 2: emit each remaining unique submodule only once across all ip/*.v files.
+  for (const entry of parsedUnits) {
+    for (const blk of entry.parsedBlocks) {
+      if (!emittedModuleNames.has(blk.modName)) {
+        emittedModuleNames.add(blk.modName);
+        entry.keptBlocks.push(blk.blockText);
+      }
+    }
+  }
+
+  for (const entry of parsedUnits) {
+    if (entry.matchedAny) {
+      if (entry.keptBlocks.length > 0) {
+        files[entry.unit.filename] = entry.keptBlocks.join('\n\n');
+      }
+      // If every module in this unit was already emitted elsewhere, skip writing
+      // the file entirely so Yosys never fails with "Re-definition of module".
+    } else if (entry.unit.verilogCode.trim()) {
+      files[entry.unit.filename] = entry.unit.verilogCode;
     }
   }
 

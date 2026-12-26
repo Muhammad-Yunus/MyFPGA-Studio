@@ -88,6 +88,9 @@ export function verifyProjectPreflight(
   }
 
   // 1b. Verify generated RTL contains no unguarded iCE40-only primitives (e.g. SB_IO)
+  // and no duplicate module declarations across .v files (which break Yosys read_verilog).
+  const declaredModules = new Map<string, string[]>();
+  const moduleDeclRegex = /(?:^|\n)\s*module\s+([a-zA-Z_][a-zA-Z0-9_$]*)\b/g;
   for (const [relPath, content] of Object.entries(generatedFiles)) {
     if (!relPath.endsWith('.v')) continue;
     const unmapped = detectUnmappedIce40Primitives(content);
@@ -96,6 +99,23 @@ export function verifyProjectPreflight(
         severity: 'error',
         source: relPath,
         message: `Unsupported iCE40 primitive(s) for Lattice ECP5 synthesis: ${unmapped.join(', ')}. Replace with ECP5-compatible RTL or LPF constraints.`,
+      });
+    }
+    moduleDeclRegex.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = moduleDeclRegex.exec(content)) !== null) {
+      const modName = m[1];
+      const filesForMod = declaredModules.get(modName) || [];
+      filesForMod.push(relPath);
+      declaredModules.set(modName, filesForMod);
+    }
+  }
+  for (const [modName, fileList] of declaredModules.entries()) {
+    if (fileList.length > 1) {
+      diagnostics.push({
+        severity: 'error',
+        source: fileList.join(', '),
+        message: `Duplicate Verilog module definition '\\${modName}' found in multiple files: ${fileList.join(', ')}.`,
       });
     }
   }
