@@ -17,6 +17,7 @@ import {
   Minimize2,
   MousePointer,
   PanelRightOpen,
+  Pencil,
   Play,
   Plus,
   Redo2,
@@ -25,6 +26,7 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  StickyNote,
   Terminal,
   Trash2,
   Undo2,
@@ -76,6 +78,8 @@ import { HardwareSymbol } from '../components/HardwareSymbol';
 import { VerilogCodeEditor } from '../components/VerilogCodeEditor';
 import { CreateIpBlockModal } from '../components/CreateIpBlockModal';
 import { BoardPinSelect } from '../components/BoardPinSelect';
+import { MarkdownNoteContent } from '../components/MarkdownNoteContent';
+import { lintVerilogSource } from '../utils/verilogLinter';
 import {
   BOARD_PIN_BLOCK_IDS,
   describePinLocation,
@@ -248,11 +252,36 @@ function buildRenderedPortRows(
   };
 }
 
+const DEFAULT_NOTE_WIDTH = 360;
+const DEFAULT_NOTE_HEIGHT = 200;
+const MIN_NOTE_WIDTH = 220;
+const MIN_NOTE_HEIGHT = 100;
+const DEFAULT_NOTE_MARKDOWN = `# Flow Note
+
+Describe this section of the schematic here.
+
+* Double-click this note to edit in **Markdown**
+* Supports *italic*, \`inline code\`, lists, and headings`;
+
+function isNoteNode(node: CanvasNode): boolean {
+  return node.blockId === 'basic_info';
+}
+
+function getNodeWidth(node: CanvasNode): number {
+  if (isNoteNode(node)) {
+    return Math.max(MIN_NOTE_WIDTH, node.width ?? DEFAULT_NOTE_WIDTH);
+  }
+  return NODE_WIDTH;
+}
+
 function getNodeHeight(
   node: CanvasNode,
   def: IpBlockDefinition | undefined,
   expandedKeys?: Set<string>
 ): number {
+  if (isNoteNode(node)) {
+    return Math.max(MIN_NOTE_HEIGHT, node.height ?? DEFAULT_NOTE_HEIGHT);
+  }
   if (!def) return 100;
   const { inputsHeight, outputsHeight } = buildRenderedPortRows(node, def, expandedKeys);
   const bodyPortsH = Math.max(inputsHeight, outputsHeight, PORT_ROW_HEIGHT * 2);
@@ -335,10 +364,23 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   const [showTopRtlModal, setShowTopRtlModal] = useState(false);
   const [inspectorWidth, setInspectorWidth] = useState(340);
   const [showRtlFullscreen, setShowRtlFullscreen] = useState(false);
+  const [rtlDrafts, setRtlDrafts] = useState<Record<string, string>>({});
   const [copiedRtl, setCopiedRtl] = useState(false);
   const [safetyWarning, setSafetyWarning] = useState<string | null>(null);
   const [customIpModalOpen, setCustomIpModalOpen] = useState(false);
   const [customIpPrefill, setCustomIpPrefill] = useState<string | undefined>(undefined);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editingNoteDraft, setEditingNoteDraft] = useState('');
+  const [resizeNoteSize, setResizeNoteSize] = useState<{
+    nodeId: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const resizeNoteSizeRef = useRef<{
+    nodeId: string;
+    width: number;
+    height: number;
+  } | null>(null);
   const [saveToast, setSaveToast] = useState<{ kind: 'saved' | 'error'; message: string } | null>(null);
   const saveToastTimerRef = useRef<number | null>(null);
   const sawEditBeforeSaveRef = useRef(false);
@@ -370,7 +412,22 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     }
   }, [saveStatus, showSaveToast]);
 
+  useEffect(() => {
+    setRtlDrafts({});
+  }, [project.id]);
+
   const handleSaveClick = useCallback(async () => {
+    const draftEntries = Object.entries(rtlDrafts);
+    if (draftEntries.length > 0) {
+      const [badNodeId, badCode] = draftEntries[0];
+      const badNode = project.nodes.find((n) => n.id === badNodeId);
+      const errCount = lintVerilogSource(badCode).filter((d) => d.severity === 'error').length;
+      showSaveToast(
+        'error',
+        `Fix ${errCount} Verilog syntax ${errCount === 1 ? 'error' : 'errors'}${badNode ? ` in ${badNode.instanceName}` : ''} before saving`
+      );
+      return;
+    }
     if (!onSaveNow) {
       showSaveToast('saved', 'Project saved');
       return;
@@ -382,7 +439,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     } else {
       showSaveToast('error', 'Save failed — please retry');
     }
-  }, [onSaveNow, project.filename, showSaveToast]);
+  }, [onSaveNow, project.filename, project.nodes, rtlDrafts, showSaveToast]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -516,7 +573,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
         if (showRtlFullscreen) setShowRtlFullscreen(false);
         else if (showTopRtlModal) setShowTopRtlModal(false);
       }
@@ -570,10 +627,11 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       let maxX = -Infinity;
       let maxY = -Infinity;
       for (const n of nodesToFit) {
+        const w = getNodeWidth(n);
         const h = getNodeHeight(n, getIpBlock(n.blockId, customIpBlocks), effectiveExpandedPortKeys);
         minX = Math.min(minX, n.x);
         minY = Math.min(minY, n.y);
-        maxX = Math.max(maxX, n.x + NODE_WIDTH);
+        maxX = Math.max(maxX, n.x + w);
         maxY = Math.max(maxY, n.y + h);
       }
 
@@ -712,6 +770,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     let draggedH = 160;
     const others: SpacingNodeRect[] = [];
     for (const n of ctx.nodes) {
+      if (isNoteNode(n)) continue;
       const def = getIpBlock(n.blockId, ctx.customIpBlocks);
       const h = getNodeHeight(n, def, ctx.expandedPortKeys);
       if (n.id === excludeNodeId) {
@@ -759,29 +818,37 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       const prevX = cur && cur.nodeId === ds.nodeId ? cur.x : ds.startX;
       const prevY = cur && cur.nodeId === ds.nodeId ? cur.y : ds.startY;
 
-      const { draggedH, others } = buildSpacingNeighbors(ds.nodeId);
-      const checked = constrainDraggedNodePosition(
-        ds.nodeId,
-        rawX,
-        rawY,
-        prevX,
-        prevY,
-        NODE_WIDTH,
-        draggedH,
-        others,
-        dragContextRef.current.wires
-      );
-
-      if (checked.blocked && checked.violation) {
-        showTransientViolation(checked.violation);
-      } else {
-        showTransientViolation(null);
-      }
-
-      if (!cur || cur.nodeId !== ds.nodeId || cur.x !== checked.x || cur.y !== checked.y) {
-        const nextPos = { nodeId: ds.nodeId, x: checked.x, y: checked.y };
+      const draggedNode = dragContextRef.current.nodes.find((n) => n.id === ds.nodeId);
+      if (draggedNode && isNoteNode(draggedNode)) {
+        const nextPos = { nodeId: ds.nodeId, x: rawX, y: rawY };
         dragNodePosRef.current = nextPos;
         setDragNodePos(nextPos);
+        showTransientViolation(null);
+      } else {
+        const { draggedH, others } = buildSpacingNeighbors(ds.nodeId);
+        const checked = constrainDraggedNodePosition(
+          ds.nodeId,
+          rawX,
+          rawY,
+          prevX,
+          prevY,
+          NODE_WIDTH,
+          draggedH,
+          others,
+          dragContextRef.current.wires
+        );
+
+        if (checked.blocked && checked.violation) {
+          showTransientViolation(checked.violation);
+        } else {
+          showTransientViolation(null);
+        }
+
+        if (!cur || cur.nodeId !== ds.nodeId || cur.x !== checked.x || cur.y !== checked.y) {
+          const nextPos = { nodeId: ds.nodeId, x: checked.x, y: checked.y };
+          dragNodePosRef.current = nextPos;
+          setDragNodePos(nextPos);
+        }
       }
     }
   }, [buildSpacingNeighbors, showTransientViolation]);
@@ -802,20 +869,25 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       if (finalPos) {
         const rawSnapX = Math.max(0, snapToSchematicGrid(finalPos.x, SCHEMATIC_GRID_SIZE));
         const rawSnapY = Math.max(0, snapToSchematicGrid(finalPos.y, SCHEMATIC_GRID_SIZE));
-        const { draggedH, others } = buildSpacingNeighbors(ds.nodeId);
-        const checked = constrainDraggedNodePosition(
-          ds.nodeId,
-          rawSnapX,
-          rawSnapY,
-          ds.startX,
-          ds.startY,
-          NODE_WIDTH,
-          draggedH,
-          others,
-          dragContextRef.current.wires
-        );
-        const snappedX = Math.max(0, snapToSchematicGrid(checked.x, SCHEMATIC_GRID_SIZE));
-        const snappedY = Math.max(0, snapToSchematicGrid(checked.y, SCHEMATIC_GRID_SIZE));
+        const draggedNode = dragContextRef.current.nodes.find((n) => n.id === ds.nodeId);
+        let snappedX = rawSnapX;
+        let snappedY = rawSnapY;
+        if (!draggedNode || !isNoteNode(draggedNode)) {
+          const { draggedH, others } = buildSpacingNeighbors(ds.nodeId);
+          const checked = constrainDraggedNodePosition(
+            ds.nodeId,
+            rawSnapX,
+            rawSnapY,
+            ds.startX,
+            ds.startY,
+            NODE_WIDTH,
+            draggedH,
+            others,
+            dragContextRef.current.wires
+          );
+          snappedX = Math.max(0, snapToSchematicGrid(checked.x, SCHEMATIC_GRID_SIZE));
+          snappedY = Math.max(0, snapToSchematicGrid(checked.y, SCHEMATIC_GRID_SIZE));
+        }
         if (snappedX !== ds.startX || snappedY !== ds.startY) {
           pushHistorySnapshot();
           onUpdateProject((p) => ({
@@ -1025,19 +1097,113 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     block.parameters.forEach((p) => {
       paramDefaults[p.name] = p.defaultValue;
     });
+    const isNote = block.id === 'basic_info';
     const newNode: CanvasNode = {
       id: `node_${Date.now()}`,
       blockId: block.id,
-      instanceName: `${block.id}_${count}`,
+      instanceName: isNote ? `note_${count}` : `${block.id}_${count}`,
+      titleOverride: isNote ? `Markdown Note ${count}` : undefined,
       x: Math.max(0, snapToSchematicGrid(x, SCHEMATIC_GRID_SIZE)),
       y: Math.max(0, snapToSchematicGrid(y, SCHEMATIC_GRID_SIZE)),
-      parameterValues: paramDefaults,
+      width: isNote ? DEFAULT_NOTE_WIDTH : undefined,
+      height: isNote ? DEFAULT_NOTE_HEIGHT : undefined,
+      parameterValues: isNote ? { INFO: DEFAULT_NOTE_MARKDOWN } : paramDefaults,
     };
     onUpdateProject(
-      (p) => ensurePinForAddedNode(p, newNode),
-      `Added IP block '${block.title}' to canvas.`
+      (p) => (isNote ? { ...p, nodes: [...p.nodes, newNode] } : ensurePinForAddedNode(p, newNode)),
+      isNote ? 'Added Markdown note to canvas.' : `Added IP block '${block.title}' to canvas.`
     );
     setSelectedNodeId(newNode.id);
+    if (isNote) {
+      setEditingNoteId(newNode.id);
+      setEditingNoteDraft(DEFAULT_NOTE_MARKDOWN);
+    }
+  };
+
+  const handleAddMarkdownNote = () => {
+    const def = getIpBlock('basic_info', customIpBlocks);
+    if (!def) return;
+    const centerWorldX = (-pan.x + viewportSize.width * 0.5) / zoom - DEFAULT_NOTE_WIDTH / 2;
+    const centerWorldY = (-pan.y + viewportSize.height * 0.35) / zoom - DEFAULT_NOTE_HEIGHT / 2;
+    addBlockAt(def, Math.max(40, centerWorldX), Math.max(40, centerWorldY));
+  };
+
+  const startEditingNote = (node: CanvasNode) => {
+    setSelectedNodeId(node.id);
+    setEditingNoteId(node.id);
+    setEditingNoteDraft(String(node.parameterValues?.INFO ?? ''));
+  };
+
+  const commitNoteEdit = () => {
+    if (!editingNoteId) return;
+    const targetId = editingNoteId;
+    const nextText = editingNoteDraft;
+    setEditingNoteId(null);
+    const existing = project.nodes.find((n) => n.id === targetId);
+    if (!existing || String(existing.parameterValues?.INFO ?? '') === nextText) return;
+    pushHistorySnapshot();
+    onUpdateProject(
+      (p) => ({
+        ...p,
+        nodes: p.nodes.map((n) =>
+          n.id === targetId
+            ? { ...n, parameterValues: { ...n.parameterValues, INFO: nextText } }
+            : n
+        ),
+      }),
+      'Updated Markdown note.'
+    );
+  };
+
+  const cancelNoteEdit = () => {
+    setEditingNoteId(null);
+    setEditingNoteDraft('');
+  };
+
+  const handleNoteResizeMouseDown = (e: React.MouseEvent, node: CanvasNode) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const startMouseX = e.clientX;
+    const startMouseY = e.clientY;
+    const startW = getNodeWidth(node);
+    const startH = getNodeHeight(node, getIpBlock(node.blockId, customIpBlocks), effectiveExpandedPortKeys);
+    setSelectedNodeId(node.id);
+
+    const onMove = (evt: MouseEvent) => {
+      const curZoom = zoomPanRef.current.zoom || 1;
+      const nextW = Math.max(
+        MIN_NOTE_WIDTH,
+        Math.min(1200, Math.round(startW + (evt.clientX - startMouseX) / curZoom))
+      );
+      const nextH = Math.max(
+        MIN_NOTE_HEIGHT,
+        Math.min(1000, Math.round(startH + (evt.clientY - startMouseY) / curZoom))
+      );
+      const size = { nodeId: node.id, width: nextW, height: nextH };
+      resizeNoteSizeRef.current = size;
+      setResizeNoteSize(size);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      const finalSize = resizeNoteSizeRef.current;
+      resizeNoteSizeRef.current = null;
+      setResizeNoteSize(null);
+      if (!finalSize) return;
+      const snappedW = Math.max(MIN_NOTE_WIDTH, snapToSchematicGrid(finalSize.width, SCHEMATIC_GRID_SIZE));
+      const snappedH = Math.max(MIN_NOTE_HEIGHT, snapToSchematicGrid(finalSize.height, SCHEMATIC_GRID_SIZE));
+      if (snappedW !== startW || snappedH !== startH) {
+        pushHistorySnapshot();
+        onUpdateProject((p) => ({
+          ...p,
+          nodes: p.nodes.map((n) =>
+            n.id === node.id ? { ...n, width: snappedW, height: snappedH } : n
+          ),
+        }));
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
   };
 
   const handleDropOnCanvas = (e: React.DragEvent) => {
@@ -1057,6 +1223,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
       'Removed IP block and connected nets.'
     );
     if (selectedNodeId === nodeId) setSelectedNodeId(null);
+    if (editingNoteId === nodeId) setEditingNoteId(null);
     if (inspectedNodeId === nodeId) {
       setInspectedNodeId(null);
       setShowRtlFullscreen(false);
@@ -1109,10 +1276,45 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
     return `${modName} #(${entries.join(', ')}) ${instName} (...);`;
   }, [inspectedNode, inspectedNodeDef, inspectedLiveVerilog]);
 
+  const inspectedDraftCode = inspectedNode ? rtlDrafts[inspectedNode.id] : undefined;
+  const inspectedEditorVerilog =
+    inspectedDraftCode !== undefined ? inspectedDraftCode : inspectedLiveVerilog;
+
+  const inspectedRtlErrors = useMemo(() => {
+    if (!inspectedNode || !inspectedNodeDef) return [];
+    if (CONNECTOR_BLOCK_IDS.has(inspectedNodeDef.id)) return [];
+    return lintVerilogSource(inspectedEditorVerilog).filter((d) => d.severity === 'error');
+  }, [inspectedNode, inspectedNodeDef, inspectedEditorVerilog]);
+
+  const handleRevertInspectedDraft = useCallback(() => {
+    if (!inspectedNode) return;
+    setRtlDrafts((prev) => {
+      if (!(inspectedNode.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[inspectedNode.id];
+      return next;
+    });
+  }, [inspectedNode]);
+
   const handleInspectedVerilogChange = useCallback(
     (code: string) => {
       if (!inspectedNode || !inspectedNodeDef) return;
-      const syncedParams = CONNECTOR_BLOCK_IDS.has(inspectedNodeDef.id)
+      const isConnector = CONNECTOR_BLOCK_IDS.has(inspectedNodeDef.id);
+      if (!isConnector) {
+        const errors = lintVerilogSource(code).filter((d) => d.severity === 'error');
+        if (errors.length > 0) {
+          // Keep invalid Verilog strictly in an unsaved draft buffer so project/SQLite/top.v stay clean
+          setRtlDrafts((prev) => ({ ...prev, [inspectedNode.id]: code }));
+          return;
+        }
+      }
+      setRtlDrafts((prev) => {
+        if (!(inspectedNode.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[inspectedNode.id];
+        return next;
+      });
+      const syncedParams = isConnector
         ? {}
         : extractParameterValuesFromVerilog(code, inspectedNodeDef.parameters);
       onUpdateProject((p) => ({
@@ -1210,17 +1412,25 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
   }, [project.nodes, customIpBlocks, effectiveExpandedPortKeys]);
 
   const displayNodes = useMemo(() => {
-    if (!dragNodePos) return project.nodes;
-    return project.nodes.map((n) =>
-      n.id === dragNodePos.nodeId ? { ...n, x: dragNodePos.x, y: dragNodePos.y } : n
-    );
-  }, [project.nodes, dragNodePos]);
+    if (!dragNodePos && !resizeNoteSize) return project.nodes;
+    return project.nodes.map((n) => {
+      let next = n;
+      if (dragNodePos && n.id === dragNodePos.nodeId) {
+        next = { ...next, x: dragNodePos.x, y: dragNodePos.y };
+      }
+      if (resizeNoteSize && n.id === resizeNoteSize.nodeId) {
+        next = { ...next, width: resizeNoteSize.width, height: resizeNoteSize.height };
+      }
+      return next;
+    });
+  }, [project.nodes, dragNodePos, resizeNoteSize]);
 
   const routingResult = useMemo(() => {
     const nodeById = new Map<string, CanvasNode>();
     const baseRects: NodeRect[] = [];
     for (const n of displayNodes) {
       nodeById.set(n.id, n);
+      if (isNoteNode(n)) continue;
       const h = nodeLayoutMap.get(n.id)?.height ?? 100;
       baseRects.push({
         id: n.id,
@@ -1442,6 +1652,15 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
           >
             <Sparkles className="w-3.5 h-3.5" />
             Tidy Layout &amp; Fit
+          </button>
+
+          <button
+            onClick={handleAddMarkdownNote}
+            title="Insert a Markdown documentation note on the schematic canvas (Icestudio basic.info)"
+            className="inline-flex items-center gap-1.5 rounded border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11.5px] font-medium text-amber-900 hover:bg-amber-100 transition-colors"
+          >
+            <StickyNote className="w-3.5 h-3.5 text-amber-600" />
+            Add Note
           </button>
 
           <div className="h-4 w-px bg-[#DCE0E4] mx-1" />
@@ -1757,7 +1976,156 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
               const inputs = cachedLayout?.inputs ?? [];
               const outputs = cachedLayout?.outputs ?? [];
               const isSelected = selectedNodeId === node.id;
-              const nodeH = cachedLayout?.height ?? getNodeHeight(node, def, effectiveExpandedPortKeys);
+              const nodeW = getNodeWidth(node);
+              const nodeH = isNoteNode(node)
+                ? getNodeHeight(node, def, effectiveExpandedPortKeys)
+                : cachedLayout?.height ?? getNodeHeight(node, def, effectiveExpandedPortKeys);
+
+              if (isNoteNode(node)) {
+                const isEditingNote = editingNoteId === node.id;
+                const noteText = String(node.parameterValues?.INFO ?? '');
+                return (
+                  <div
+                    key={node.id}
+                    data-markdown-note="true"
+                    onMouseDown={(e) => {
+                      if (isEditingNote) {
+                        e.stopPropagation();
+                        return;
+                      }
+                      handleNodeMouseDown(e, node);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      if (!isEditingNote) startEditingNote(node);
+                    }}
+                    style={{
+                      left: node.x,
+                      top: node.y,
+                      width: nodeW,
+                      height: nodeH,
+                    }}
+                    className={`box-border absolute flex flex-col rounded-md border shadow-sm overflow-hidden transition-shadow ${
+                      isEditingNote
+                        ? 'z-30 border-amber-500 ring-2 ring-amber-400/70 bg-[#FFFDF2] shadow-lg'
+                        : isSelected
+                        ? 'z-20 border-amber-600 ring-2 ring-[#00979D] bg-[#FFFDF4] shadow-md'
+                        : 'z-0 border-[#E5D39E] bg-[#FFFDF5]/95 hover:border-amber-400'
+                    }`}
+                  >
+                    <div className="shrink-0 flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#F9EBB8]/90 border-b border-[#E5D39E] cursor-move select-none">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <StickyNote className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        <span className="text-[11px] font-semibold text-amber-950 truncate">
+                          {node.titleOverride || node.instanceName || 'Markdown Note'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {isEditingNote ? (
+                          <>
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                cancelNoteEdit();
+                              }}
+                              className="rounded px-1.5 py-0.5 text-[10px] font-medium text-amber-900/80 hover:bg-amber-900/10"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                commitNoteEdit();
+                              }}
+                              className="rounded bg-[#00979D] px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-[#007B80]"
+                            >
+                              Done
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <span className="hidden sm:inline text-[9.5px] text-amber-900/60 mr-0.5">
+                              Double-click to edit
+                            </span>
+                            <button
+                              type="button"
+                              title="Edit Markdown note"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                startEditingNote(node);
+                              }}
+                              className="rounded p-0.5 text-amber-900/75 hover:bg-amber-900/10 hover:text-amber-950"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Inspect note"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedNodeId(node.id);
+                                setInspectedNodeId(node.id);
+                              }}
+                              className="rounded p-0.5 text-amber-900/75 hover:bg-amber-900/10 hover:text-amber-950"
+                            >
+                              <Code2 className="w-3 h-3" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div
+                      className="flex-1 min-h-0 overflow-y-auto px-3 py-2"
+                      onWheel={(e) => {
+                        if (isEditingNote || e.currentTarget.scrollHeight > e.currentTarget.clientHeight) {
+                          e.stopPropagation();
+                        }
+                      }}
+                    >
+                      {isEditingNote ? (
+                        <textarea
+                          autoFocus
+                          value={editingNoteDraft}
+                          onChange={(e) => setEditingNoteDraft(e.target.value)}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                              e.preventDefault();
+                              commitNoteEdit();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              cancelNoteEdit();
+                            }
+                          }}
+                          onBlur={() => commitNoteEdit()}
+                          placeholder="# Heading&#10;&#10;Write **bold**, *italic*, or lists..."
+                          className="w-full h-full min-h-[80px] resize-none bg-transparent font-mono text-[12px] leading-relaxed text-slate-900 focus:outline-none"
+                        />
+                      ) : (
+                        <MarkdownNoteContent markdown={noteText} />
+                      )}
+                    </div>
+
+                    <div
+                      onMouseDown={(e) => handleNoteResizeMouseDown(e, node)}
+                      title="Drag to resize note"
+                      className="absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize flex items-end justify-end p-0.5 text-amber-800/50 hover:text-amber-900"
+                    >
+                      <svg viewBox="0 0 10 10" className="w-2.5 h-2.5" fill="none">
+                        <path d="M9 1L1 9M9 5L5 9" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+                      </svg>
+                    </div>
+                  </div>
+                );
+              }
 
               return (
                 <div
@@ -2028,10 +2396,13 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
               let maxY = Math.max(700, vpWorldY + vpWorldH);
 
               for (const n of displayNodes) {
-                const h = nodeLayoutMap.get(n.id)?.height ?? 116;
+                const w = getNodeWidth(n);
+                const h = isNoteNode(n)
+                  ? getNodeHeight(n, getIpBlock(n.blockId, customIpBlocks), effectiveExpandedPortKeys)
+                  : nodeLayoutMap.get(n.id)?.height ?? 116;
                 minX = Math.min(minX, n.x - 40);
                 minY = Math.min(minY, n.y - 40);
-                maxX = Math.max(maxX, n.x + NODE_WIDTH + 40);
+                maxX = Math.max(maxX, n.x + w + 40);
                 maxY = Math.max(maxY, n.y + h + 40);
               }
 
@@ -2082,20 +2453,27 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                   {displayNodes.map((n) => {
                     const cached = nodeLayoutMap.get(n.id);
                     const def = cached?.def ?? getIpBlock(n.blockId, customIpBlocks);
-                    const h = cached?.height ?? 116;
+                    const w = getNodeWidth(n);
+                    const h = isNoteNode(n)
+                      ? getNodeHeight(n, def, effectiveExpandedPortKeys)
+                      : cached?.height ?? 116;
                     const theme = n.colorThemeOverride || def?.colorTheme;
-                    const color = theme ? THEME_BLOCK_COLORS[theme].bg : '#64748B';
+                    const color = isNoteNode(n)
+                      ? '#FDE68A'
+                      : theme
+                      ? THEME_BLOCK_COLORS[theme].bg
+                      : '#64748B';
                     return (
                       <rect
                         key={n.id}
                         x={n.x * scale + offX}
                         y={n.y * scale + offY}
-                        width={Math.max(4, NODE_WIDTH * scale)}
+                        width={Math.max(4, w * scale)}
                         height={Math.max(3, h * scale)}
                         rx={1.5}
                         fill={color}
-                        stroke={selectedNodeId === n.id ? '#0F172A' : 'none'}
-                        strokeWidth={1}
+                        stroke={selectedNodeId === n.id ? '#0F172A' : isNoteNode(n) ? '#D97706' : 'none'}
+                        strokeWidth={isNoteNode(n) ? 0.8 : 1}
                       />
                     );
                   })}
@@ -2274,6 +2652,135 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                 </div>
               )}
 
+              {inspectedNode.blockId === 'basic_info' ? (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Note Title
+                    </label>
+                    <input
+                      type="text"
+                      value={inspectedNode.titleOverride ?? ''}
+                      placeholder="Markdown Note"
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        onUpdateProject((p) => ({
+                          ...p,
+                          nodes: p.nodes.map((n) =>
+                            n.id === inspectedNode.id ? { ...n, titleOverride: val } : n
+                          ),
+                        }));
+                      }}
+                      className="w-full rounded border border-[#DCE0E4] px-2.5 py-1.5 text-xs text-slate-800 focus:border-[#00979D] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="rounded border border-[#E5D39E] bg-[#FFFDF5] p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide text-amber-900">
+                        Markdown Source
+                      </span>
+                      <span className="text-[10px] font-mono text-amber-900/60">
+                        {getNodeWidth(inspectedNode)} × {getNodeHeight(inspectedNode, inspectedNodeDef, effectiveExpandedPortKeys)} px
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {[
+                        { label: 'H1', insert: '# Heading\n' },
+                        { label: 'H2', insert: '## Subheading\n' },
+                        { label: 'Bold', insert: '**bold**' },
+                        { label: 'Italic', insert: '*italic*' },
+                        { label: 'Code', insert: '`code`' },
+                        { label: 'List', insert: '- Item 1\n  - Nested item\n' },
+                        { label: '1. List', insert: '1. First\n2. Second\n' },
+                      ].map((snip) => (
+                        <button
+                          key={snip.label}
+                          type="button"
+                          onClick={() =>
+                            onUpdateProject((p) => ({
+                              ...p,
+                              nodes: p.nodes.map((n) => {
+                                if (n.id !== inspectedNode.id) return n;
+                                const cur = String(n.parameterValues?.INFO ?? '');
+                                const sep = cur && !cur.endsWith('\n') ? '\n' : '';
+                                return {
+                                  ...n,
+                                  parameterValues: {
+                                    ...n.parameterValues,
+                                    INFO: `${cur}${sep}${snip.insert}`,
+                                  },
+                                };
+                              }),
+                            }))
+                          }
+                          className="rounded border border-amber-300/80 bg-white px-1.5 py-0.5 text-[10px] font-medium text-amber-900 hover:bg-amber-100"
+                        >
+                          + {snip.label}
+                        </button>
+                      ))}
+                    </div>
+                    <textarea
+                      value={String(inspectedNode.parameterValues?.INFO ?? '')}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        onUpdateProject((p) => ({
+                          ...p,
+                          nodes: p.nodes.map((n) =>
+                            n.id === inspectedNode.id
+                              ? { ...n, parameterValues: { ...n.parameterValues, INFO: val } }
+                              : n
+                          ),
+                        }));
+                      }}
+                      rows={8}
+                      placeholder="# Markdown Note&#10;&#10;Explain this part of the flow..."
+                      className="w-full rounded border border-[#E5D39E] bg-white px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-slate-800 focus:border-[#00979D] focus:outline-none resize-y"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                        Live Preview
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {[
+                          { label: 'S', w: 280, h: 140 },
+                          { label: 'M', w: 400, h: 240 },
+                          { label: 'L', w: 620, h: 420 },
+                        ].map((preset) => (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            title={`Resize note to ${preset.w}×${preset.h}`}
+                            onClick={() =>
+                              onUpdateProject((p) => ({
+                                ...p,
+                                nodes: p.nodes.map((n) =>
+                                  n.id === inspectedNode.id
+                                    ? { ...n, width: preset.w, height: preset.h }
+                                    : n
+                                ),
+                              }))
+                            }
+                            className="rounded border border-[#DCE0E4] bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50"
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="rounded border border-[#E5D39E] bg-[#FFFDF5] p-3 max-h-64 overflow-y-auto">
+                      <MarkdownNoteContent
+                        markdown={String(inspectedNode.parameterValues?.INFO ?? '')}
+                        compact
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <>
               {inspectedNodeDef.parameters.length > 0 && (
                 <div className="space-y-2.5">
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
@@ -2487,15 +2994,35 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center gap-1 flex-wrap">
+                    {inspectedDraftCode !== undefined && inspectedRtlErrors.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleRevertInspectedDraft}
+                        title="Discard unsaved invalid Verilog changes and restore last valid version"
+                        className="inline-flex items-center gap-1 rounded border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10.5px] font-medium text-rose-700 hover:bg-rose-100"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Revert</span>
+                      </button>
+                    )}
                     {onSaveCustomIp && !CONNECTOR_BLOCK_IDS.has(inspectedNodeDef.id) && (
                       <button
                         type="button"
+                        disabled={inspectedRtlErrors.length > 0}
                         onClick={() => {
-                          setCustomIpPrefill(inspectedLiveVerilog);
+                          if (inspectedRtlErrors.length > 0) {
+                            showSaveToast('error', 'Fix Verilog syntax errors before saving Custom IP');
+                            return;
+                          }
+                          setCustomIpPrefill(inspectedEditorVerilog);
                           setCustomIpModalOpen(true);
                         }}
-                        title="Save this Verilog module as a reusable Custom IP Block in SQLite"
-                        className="inline-flex items-center gap-1 rounded border border-[#E47128]/40 bg-[#E47128]/10 px-2 py-0.5 text-[10.5px] font-medium text-[#C65D1B] hover:bg-[#E47128]/20"
+                        title={
+                          inspectedRtlErrors.length > 0
+                            ? 'Fix Verilog syntax errors before saving as Custom IP'
+                            : 'Save this Verilog module as a reusable Custom IP Block in SQLite'
+                        }
+                        className="inline-flex items-center gap-1 rounded border border-[#E47128]/40 bg-[#E47128]/10 px-2 py-0.5 text-[10.5px] font-medium text-[#C65D1B] hover:bg-[#E47128]/20 disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <BookmarkPlus className="w-3 h-3" />
                         <span>Save Custom IP</span>
@@ -2503,7 +3030,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={() => handleCopyCode(inspectedLiveVerilog)}
+                      onClick={() => handleCopyCode(inspectedEditorVerilog)}
                       title="Copy Module Verilog"
                       className="inline-flex items-center gap-1 rounded border border-[#DCE0E4] bg-white px-2 py-0.5 text-[10.5px] font-medium text-slate-600 hover:bg-slate-50"
                     >
@@ -2530,6 +3057,17 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                     </button>
                   </div>
                 </div>
+                {inspectedRtlErrors.length > 0 && (
+                  <div className="mb-1.5 flex items-center justify-between gap-2 rounded border border-rose-300 bg-rose-50 px-2 py-1 text-[10.5px] text-rose-700">
+                    <span className="font-medium truncate">
+                      Unsaved · {inspectedRtlErrors.length} syntax{' '}
+                      {inspectedRtlErrors.length === 1 ? 'error' : 'errors'} (fix to save)
+                    </span>
+                    <span className="font-mono text-[10px] text-rose-600 shrink-0">
+                      Ln {inspectedRtlErrors[0].line}
+                    </span>
+                  </div>
+                )}
                 {inspectedInstPreview && (
                   <div
                     title="Emitted top.v parameter override for this instance"
@@ -2542,12 +3080,18 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                   </div>
                 )}
                 <VerilogCodeEditor
-                  value={inspectedLiveVerilog}
+                  value={inspectedEditorVerilog}
                   onChange={handleInspectedVerilogChange}
-                  heightClassName={inspectorWidth >= 480 ? 'h-80' : 'h-60'}
+                  heightClassName={inspectorWidth >= 480 ? 'h-96' : 'h-72'}
                   fontSize="sm"
+                  showDiagnostics={!CONNECTOR_BLOCK_IDS.has(inspectedNodeDef.id)}
+                  unsavedErrorMessage={
+                    inspectedRtlErrors.length > 0 ? 'Not saved' : undefined
+                  }
                 />
               </div>
+                </>
+              )}
             </div>
           </aside>
         )}
@@ -2878,11 +3422,30 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
+                {inspectedRtlErrors.length > 0 && (
+                  <span className="hidden sm:inline-flex items-center gap-1 rounded border border-rose-500/50 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-300">
+                    Unsaved · {inspectedRtlErrors.length}{' '}
+                    {inspectedRtlErrors.length === 1 ? 'error' : 'errors'} (fix to save)
+                  </span>
+                )}
+
+                {inspectedDraftCode !== undefined && inspectedRtlErrors.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleRevertInspectedDraft}
+                    className="inline-flex items-center gap-1 rounded border border-rose-500/50 bg-rose-500/15 px-2.5 py-1 text-xs font-medium text-rose-200 hover:bg-rose-500/25"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Revert
+                  </button>
+                )}
+
                 {inspectedNode.customVerilog !== undefined &&
                   inspectedNode.customVerilog !== inspectedNodeDef.verilogModule && (
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        handleRevertInspectedDraft();
                         onUpdateProject(
                           (p) => ({
                             ...p,
@@ -2891,8 +3454,8 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                             ),
                           }),
                           `Reset ${inspectedNode.instanceName} Verilog RTL to library default.`
-                        )
-                      }
+                        );
+                      }}
                       className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
@@ -2902,7 +3465,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => handleCopyCode(inspectedLiveVerilog)}
+                  onClick={() => handleCopyCode(inspectedEditorVerilog)}
                   className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
                 >
                   {copiedRtl ? (
@@ -2921,7 +3484,7 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
                 <button
                   type="button"
                   onClick={() =>
-                    downloadTextFile(`${inspectedNodeDef.id}.v`, inspectedLiveVerilog)
+                    downloadTextFile(`${inspectedNodeDef.id}.v`, inspectedEditorVerilog)
                   }
                   className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
                 >
@@ -2942,18 +3505,22 @@ export const CanvasWorkspaceView: React.FC<CanvasWorkspaceViewProps> = ({
 
             <div className="flex-1 min-h-0 p-3 flex flex-col">
               <VerilogCodeEditor
-                value={inspectedLiveVerilog}
+                value={inspectedEditorVerilog}
                 onChange={handleInspectedVerilogChange}
                 heightClassName="flex-1 h-full"
                 fontSize="md"
+                showDiagnostics={!CONNECTOR_BLOCK_IDS.has(inspectedNodeDef.id)}
+                unsavedErrorMessage={
+                  inspectedRtlErrors.length > 0 ? 'Not saved — fix errors first' : undefined
+                }
               />
             </div>
 
             <div className="flex items-center justify-between border-t border-slate-800 bg-[#1E293B] px-5 py-1.5 text-[11px] font-mono text-slate-400">
               <span>
-                Verilog-2001 / ECP5 RTL · {inspectedLiveVerilog.split('\n').length} lines
+                Verilog-2001 / ECP5 RTL · {inspectedEditorVerilog.split('\n').length} lines
               </span>
-              <span>Press Esc to exit full screen</span>
+              <span>Ctrl+Space Autocomplete · Ctrl+K AI Edit · Esc Exit</span>
             </div>
           </div>
         </div>

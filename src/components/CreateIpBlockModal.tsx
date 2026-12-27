@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, CheckCircle2, Code2, Cpu, Upload, X } from 'lucide-react';
 import { BlockCategory, BlockColorTheme, IpBlockDefinition } from '../types/fpga';
 import { parseVerilogModule, sanitizeVerilogIdentifier } from '../utils/verilogParser';
+import { lintVerilogSource } from '../utils/verilogLinter';
 import { VerilogCodeEditor } from './VerilogCodeEditor';
 
 interface CreateIpBlockModalProps {
@@ -146,6 +147,10 @@ export const CreateIpBlockModal: React.FC<CreateIpBlockModalProps> = ({
   }, [open, initialBlock, prefillVerilog]);
 
   const parsed = useMemo(() => parseVerilogModule(verilogModule), [verilogModule]);
+  const lintErrors = useMemo(
+    () => lintVerilogSource(verilogModule).filter((d) => d.severity === 'error'),
+    [verilogModule]
+  );
 
   if (!open) return null;
 
@@ -164,6 +169,11 @@ export const CreateIpBlockModal: React.FC<CreateIpBlockModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (lintErrors.length > 0) {
+      const first = lintErrors[0];
+      setSubmitError(`Cannot save — Ln ${first.line}:${first.column}: ${first.message}`);
+      return;
+    }
     if (parsed.errors.length > 0 || !parsed.moduleName) {
       setSubmitError(parsed.errors[0] || 'Fix Verilog syntax errors before saving.');
       return;
@@ -447,13 +457,20 @@ export const CreateIpBlockModal: React.FC<CreateIpBlockModalProps> = ({
               onChange={setVerilogModule}
               heightClassName="flex-1 min-h-[340px]"
               fontSize="sm"
+              showDiagnostics
+              unsavedErrorMessage={
+                lintErrors.length > 0 ? 'Fix syntax errors to save' : undefined
+              }
             />
           </div>
         </div>
 
         <div className="flex items-center justify-between gap-3 border-t border-[#DCE0E4] bg-[#F4F6F7] px-5 py-3 shrink-0">
           <div className="text-xs text-rose-600 font-medium">
-            {submitError || ''}
+            {submitError ||
+              (lintErrors.length > 0
+                ? `Cannot save: ${lintErrors.length} syntax ${lintErrors.length === 1 ? 'error' : 'errors'} (Ln ${lintErrors[0].line}: ${lintErrors[0].message})`
+                : '')}
           </div>
           <div className="flex items-center gap-2.5">
             <button
@@ -465,7 +482,7 @@ export const CreateIpBlockModal: React.FC<CreateIpBlockModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={saving || parsed.errors.length > 0}
+              disabled={saving || parsed.errors.length > 0 || lintErrors.length > 0}
               className="rounded bg-[#00979D] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#007F85] disabled:opacity-50"
             >
               {saving ? 'Saving to SQLite...' : initialBlock ? 'Update Custom IP' : 'Save Custom IP'}

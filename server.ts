@@ -16,7 +16,9 @@ import {
   JtagDetectResult,
   ToolchainDoctorReport,
 } from './src/types/fpga';
+import { GoogleGenAI } from '@google/genai';
 import { parseToolchainLogs, parseVerilogModule, sanitizeVerilogIdentifier } from './src/utils/verilogParser';
+import { lintVerilogSource } from './src/utils/verilogLinter';
 
 const execFileAsync = promisify(execFile);
 const HOST_WORKSPACE_ROOT = path.resolve(os.tmpdir(), 'ecp5-studio-host-workspaces');
@@ -1603,6 +1605,254 @@ export function createApp(repo: Ecp5Repository): Express {
       streamer.endWithDone(responsePayload);
     } else {
       res.json(responsePayload);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Grounded Verilog-2001 / Lattice ECP5 Inline AI Editor
+  // ---------------------------------------------------------------------------
+  const VERILOG_INLINE_SYSTEM_INSTRUCTION = `You are a strict inline code editor exclusively for synthesizable Verilog-2001 RTL targeting Lattice ECP5 FPGAs (Yosys synth_ecp5 / nextpnr-ecp5).
+
+STRICT RULES (NO HALLUCINATIONS):
+1. SCOPE: Only fulfill requests about Verilog-2001 RTL, digital logic, FPGA timing/synthesis, comments inside Verilog, or Lattice ECP5 primitives. If the user asks about anything unrelated (Python, JavaScript, web apps, recipes, essays, general chat, jokes, etc.), set "refused": true, "updatedCode": "", and explain concisely in "summary" that this inline editor only supports Verilog-2001 / ECP5 RTL.
+2. LANGUAGE STANDARD: Emit valid, synthesizable Verilog-2001 ONLY. Do NOT introduce SystemVerilog syntax (no "logic", "always_ff", "always_comb", "enum", "typedef", "interface", "struct", or "pack") unless it already exists in the input code.
+3. NO INVENTED SYMBOLS: Every signal, register, wire, parameter, port, and module name you use MUST either already exist in the provided code or be explicitly declared inside "updatedCode".
+4. NO FAKE OR iCE40 PRIMITIVES: Never invent primitive names. Never emit iCE40-only primitives (SB_IO, SB_GB, SB_PLL40_CORE, SB_RAM40_4K, SB_SPRAM256KA) for Lattice ECP5 targets. Preserve existing ECP5 primitives (EHXPLLL, DP16KD, TRELLIS_FF, LUT4, OBUF, IBUF, BB, etc.) and \`ifdef / \`else / \`endif / (* ... *) attributes verbatim unless asked to change them.
+5. PRESERVE INTERFACE: Keep the exact module name, port names, port directions, bit widths, and parameter names unless the instruction explicitly asks to rename, add, or remove them.
+6. COMPLETE FILE OUTPUT: When "refused" is false, "updatedCode" must contain the COMPLETE updated Verilog module source (from module header to endmodule), with zero markdown code fences (\`\`\`), zero extra commentary outside the JSON fields, and 100% clean syntax (balanced begin/end, case/endcase, parentheses, semicolons, and module/endmodule).
+7. MINIMAL DIFF: Change only what the instruction asks for. Keep untouched formatting and comments intact.
+8. CONCISE SUMMARY: Write a single plain-language sentence in "summary" describing the exact Verilog edit made (matching the user's language if Indonesian or English).`;
+
+  const VERILOG_EDIT_SCHEMA = {
+    type: 'object',
+    properties: {
+      refused: {
+        type: 'boolean',
+        description: 'True if the request is unrelated to Verilog-2001 / digital logic / FPGA RTL.',
+      },
+      summary: {
+        type: 'string',
+        description: 'One concise plain-language sentence describing the edit or refusal reason.',
+      },
+      updatedCode: {
+        type: 'string',
+        description:
+          'Complete valid Verilog-2001 source code with no markdown fences when refused is false; empty string when refused is true.',
+      },
+    },
+    required: ['refused', 'summary', 'updatedCode'],
+  };
+
+  const getGeminiClient = () => {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      return null;
+    }
+    return new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  };
+
+  const stripCodeFences = (raw: string): string => {
+    const trimmed = raw.trim();
+    const fence = trimmed.match(/^```(?:verilog|systemverilog|v|sv)?\s*\n([\s\S]*?)\n```$/i);
+    return fence ? fence[1] : trimmed;
+  };
+
+  const parseEditResponse = (
+    text: string | undefined
+  ): { refused: boolean; summary: string; updatedCode: string } | null => {
+    if (!text) return null;
+    try {
+      const parsed = JSON.parse(text.trim()) as {
+        refused?: unknown;
+        summary?: unknown;
+        updatedCode?: unknown;
+      };
+      if (typeof parsed.refused !== 'boolean' || typeof parsed.summary !== 'string') {
+        return null;
+      }
+      return {
+        refused: parsed.refused,
+        summary: parsed.summary.trim(),
+        updatedCode:
+          typeof parsed.updatedCode === 'string' ? stripCodeFences(parsed.updatedCode) : '',
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  app.post('/api/ai/verilog-edit', async (req: Request, res: Response) => {
+    const { instruction, code, selection, diagnostics } = (req.body || {}) as {
+      instruction?: unknown;
+      code?: unknown;
+      selection?: { startLine?: number; endLine?: number; text?: string } | null;
+      diagnostics?: Array<{ line?: number; column?: number; message?: string; severity?: string }>;
+    };
+
+    if (typeof instruction !== 'string' || !instruction.trim()) {
+      res.status(400).json({ error: 'Instruction is required.' });
+      return;
+    }
+    if (instruction.length > 1000) {
+      res.status(400).json({ error: 'Instruction is too long (max 1000 characters).' });
+      return;
+    }
+    if (typeof code !== 'string') {
+      res.status(400).json({ error: 'Verilog source code is required.' });
+      return;
+    }
+    if (code.length > 50000) {
+      res.status(400).json({ error: 'Verilog source code exceeds 50KB inline limit.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured. Please check your API key in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const selBlock =
+      selection &&
+      typeof selection.startLine === 'number' &&
+      typeof selection.endLine === 'number' &&
+      typeof selection.text === 'string' &&
+      selection.text.trim()
+        ? `\nFOCUSED SELECTION (Lines ${selection.startLine}–${selection.endLine}):\n${selection.text}\n`
+        : '';
+
+    const diagList = Array.isArray(diagnostics) ? diagnostics.slice(0, 15) : [];
+    const diagBlock =
+      diagList.length > 0
+        ? `\nCURRENT LINTER DIAGNOSTICS:\n${diagList
+            .map(
+              (d) =>
+                `- [${String(d.severity || 'error').toUpperCase()}] Ln ${Number(d.line) || '?'}:${
+                  Number(d.column) || '?'
+                }: ${String(d.message || '')}`
+            )
+            .join('\n')}\n`
+        : '';
+
+    const numberedCode = code
+      .split('\n')
+      .map((line, idx) => `${idx + 1}: ${line}`)
+      .join('\n');
+
+    const promptText = `USER INSTRUCTION:\n${instruction.trim()}\n${selBlock}${diagBlock}\nCURRENT VERILOG-2001 FILE (with line numbers for reference — do NOT include line numbers in updatedCode):\n${numberedCode}`;
+
+    const runModel = async (userPrompt: string) =>
+      ai.interactions.create({
+        model: 'gemini-helium',
+        input: userPrompt,
+        system_instruction: VERILOG_INLINE_SYSTEM_INSTRUCTION,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: VERILOG_EDIT_SCHEMA,
+        },
+        store: false,
+      });
+
+    try {
+      const firstInteraction = await runModel(promptText);
+      const firstResult = parseEditResponse(firstInteraction.output_text);
+      if (!firstResult) {
+        res.status(502).json({
+          error: 'AI returned an invalid response format. Please try again.',
+        });
+        return;
+      }
+
+      if (firstResult.refused) {
+        res.json({
+          refused: true,
+          summary:
+            firstResult.summary ||
+            'Inline AI editor only supports Verilog-2001 / Lattice ECP5 RTL requests.',
+          updatedCode: '',
+          diagnostics: [],
+          errorCount: 0,
+          repaired: false,
+          verified: false,
+        });
+        return;
+      }
+
+      let candidateCode = firstResult.updatedCode;
+      let summary = firstResult.summary;
+      let lintDiags = lintVerilogSource(candidateCode);
+      let lintErrors = lintDiags.filter((d) => d.severity === 'error');
+      let repaired = false;
+
+      // Grounding gate: if the AI introduced any lint error, run 1 automatic self-repair pass
+      if (lintErrors.length > 0 && candidateCode.trim().length > 0) {
+        const repairPrompt = `Your previous Verilog-2001 output had syntax/lint errors caught by the static verifier. Fix ALL of them strictly in Verilog-2001 while fulfilling the original instruction and keeping untouched parts intact.
+
+ORIGINAL INSTRUCTION:
+${instruction.trim()}
+
+LINTER ERRORS TO FIX:
+${lintErrors.map((e) => `- Ln ${e.line}:${e.column} [${e.code}]: ${e.message}`).join('\n')}
+
+CODE TO REPAIR (do NOT include line numbers in updatedCode):
+${candidateCode
+  .split('\n')
+  .map((line, idx) => `${idx + 1}: ${line}`)
+  .join('\n')}`;
+
+        const repairInteraction = await runModel(repairPrompt);
+        const repairedResult = parseEditResponse(repairInteraction.output_text);
+        if (repairedResult && !repairedResult.refused && repairedResult.updatedCode.trim()) {
+          const repairedDiags = lintVerilogSource(repairedResult.updatedCode);
+          const repairedErrors = repairedDiags.filter((d) => d.severity === 'error');
+          if (repairedErrors.length <= lintErrors.length) {
+            candidateCode = repairedResult.updatedCode;
+            summary = repairedResult.summary || summary;
+            lintDiags = repairedDiags;
+            lintErrors = repairedErrors;
+            repaired = true;
+          }
+        }
+      }
+
+      res.json({
+        refused: false,
+        summary,
+        updatedCode: candidateCode,
+        diagnostics: lintDiags,
+        errorCount: lintErrors.length,
+        repaired,
+        verified: lintErrors.length === 0 && /\bmodule\b/.test(candidateCode) && /\bendmodule\b/.test(candidateCode),
+      });
+    } catch (err) {
+      const e = err as { status?: number; message?: string };
+      const status = typeof e?.status === 'number' ? e.status : 500;
+      const msg = e?.message || 'AI Verilog edit request failed.';
+      if (status === 400 || status === 403 || /api.?key|permission/i.test(msg)) {
+        res.status(status === 403 ? 403 : 400).json({
+          error:
+            'Gemini API key error. Please check your API key in Settings > Secrets.',
+        });
+        return;
+      }
+      if (status === 429 || /quota|resource_exhausted/i.test(msg)) {
+        res.status(429).json({
+          error:
+            'Gemini API rate limit reached. Please wait a moment or check your billing-enabled key in Settings > Secrets.',
+        });
+        return;
+      }
+      res.status(502).json({
+        error: msg,
+      });
     }
   });
 

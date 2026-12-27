@@ -100,6 +100,8 @@ export interface CanvasNode {
   portsOverride?: IpPort[];
   x: number;
   y: number;
+  width?: number;
+  height?: number;
   parameterValues: Record<string, string | number | boolean>;
   memInitData?: string;
   customVerilog?: string;

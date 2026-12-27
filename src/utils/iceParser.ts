@@ -1098,6 +1098,50 @@ const IMPORT_GLOBAL_CTRL_REGEX = /^(clk|clka|clkb|clock|clk_in|clk_25m|clk_50m|r
 function refineImportedIceLayout(nodes: CanvasNode[], wires: CanvasWire[]): void {
   if (nodes.length === 0) return;
 
+  const noteNodes = nodes.filter((n) => n.blockId === 'basic_info');
+  const hwNodes = nodes.filter((n) => n.blockId !== 'basic_info');
+
+  if (noteNodes.length > 0 && hwNodes.length === 0) {
+    const minNoteX = noteNodes.reduce((m, n) => Math.min(m, n.x), Infinity);
+    const minNoteY = noteNodes.reduce((m, n) => Math.min(m, n.y), Infinity);
+    const shiftX = Number.isFinite(minNoteX) ? 40 - minNoteX : 0;
+    const shiftY = Number.isFinite(minNoteY) ? 40 - minNoteY : 0;
+    for (const n of noteNodes) {
+      n.x = Math.max(0, snapToGrid(n.x + shiftX));
+      n.y = Math.max(0, snapToGrid(n.y + shiftY));
+    }
+    return;
+  }
+
+  if (noteNodes.length > 0) {
+    // Refine hardware nodes strictly by themselves first, then park notes cleanly above
+    refineImportedIceLayout(hwNodes, wires);
+    let noteCursorX = 40;
+    let noteRowY = 40;
+    let rowMaxH = 0;
+    const maxRowWidth = 1400;
+    for (const note of noteNodes) {
+      const nw = snapToGrid(note.width ?? 360);
+      const nh = snapToGrid(note.height ?? 180);
+      if (noteCursorX > 40 && noteCursorX + nw > maxRowWidth) {
+        noteCursorX = 40;
+        noteRowY = snapToGrid(noteRowY + rowMaxH + 40);
+        rowMaxH = 0;
+      }
+      note.x = noteCursorX;
+      note.y = noteRowY;
+      noteCursorX = snapToGrid(noteCursorX + nw + 40);
+      rowMaxH = Math.max(rowMaxH, nh);
+    }
+    const notesBottom = snapToGrid(noteRowY + rowMaxH + 60);
+    const minHwY = hwNodes.reduce((m, n) => Math.min(m, n.y), Infinity);
+    const shiftY = Number.isFinite(minHwY) && minHwY < notesBottom ? snapToGrid(notesBottom - minHwY) : 0;
+    if (shiftY > 0) {
+      for (const n of hwNodes) n.y += shiftY;
+    }
+    return;
+  }
+
   const nodeMap = new Map<string, CanvasNode>();
   const origX = new Map<string, number>();
   const origY = new Map<string, number>();
@@ -1542,6 +1586,20 @@ export function migrateIceToEcp5WithReport(
         else if (p.value !== undefined && !Number.isNaN(Number(p.value)) && p.value !== '') paramObj[p.name] = Number(p.value);
         else if (p.value !== undefined) paramObj[p.name] = p.value;
       }
+      if (b.type === 'basic.info') {
+        const rawW = Number(b.size?.width);
+        const rawH = Number(b.size?.height);
+        return {
+          id: b.id,
+          blockId: 'basic_info',
+          instanceName: b.data?.name || `note_${b.id.slice(0, 6)}`,
+          x: Math.max(0, snapToGrid(b.position?.x ?? 40)),
+          y: Math.max(0, snapToGrid(b.position?.y ?? 40)),
+          width: Number.isFinite(rawW) && rawW > 0 ? snapToGrid(Math.max(220, Math.min(960, rawW))) : 360,
+          height: Number.isFinite(rawH) && rawH > 0 ? snapToGrid(Math.max(100, Math.min(960, rawH))) : 180,
+          parameterValues: { INFO: String(b.data?.info ?? paramObj.INFO ?? '') },
+        };
+      }
       return {
         id: b.id,
         blockId: b.type.replace(/^ecp5\./, ''),
@@ -1738,7 +1796,35 @@ export function migrateIceToEcp5WithReport(
   });
 
   for (const b of orderedBlocks) {
-    if (b.type === 'basic.info' || b.type === 'basic.inputLabel' || b.type === 'basic.outputLabel') {
+    if (b.type === 'basic.inputLabel' || b.type === 'basic.outputLabel') {
+      continue;
+    }
+
+    if (b.type === 'basic.info') {
+      const infoText = String(b.data?.info ?? '');
+      if (!infoText.trim()) continue;
+      const noteIdx = nodes.filter((n) => n.blockId === 'basic_info').length + 1;
+      const rawW = Number(b.size?.width);
+      const rawH = Number(b.size?.height);
+      const noteWidth =
+        Number.isFinite(rawW) && rawW > 0
+          ? snapToGrid(Math.max(220, Math.min(960, rawW)))
+          : 360;
+      const noteHeight =
+        Number.isFinite(rawH) && rawH > 0
+          ? snapToGrid(Math.max(100, Math.min(960, rawH)))
+          : 180;
+      nodes.push({
+        id: b.id,
+        blockId: 'basic_info',
+        instanceName: `note_${noteIdx}`,
+        titleOverride: b.data?.name || `Markdown Note ${noteIdx}`,
+        x: Math.max(0, snapToGrid((b.position?.x ?? 0) - baseOffsetX + 40)),
+        y: Math.max(0, snapToGrid((b.position?.y ?? 0) - baseOffsetY + 40)),
+        width: noteWidth,
+        height: noteHeight,
+        parameterValues: { INFO: infoText },
+      });
       continue;
     }
 
@@ -2051,12 +2137,17 @@ export function migrateIceToEcp5WithReport(
       tgt.x = snapToGrid(src.x + SCHEMATIC_COL_STEP);
     }
   }
-  spreadOverlappingNodes(nodes);
+  spreadOverlappingNodes(nodes.filter((n) => n.blockId !== 'basic_info'));
 
   // Detect Icestudio implicit global clock pins (clock ports that were left unwired in .ice)
   const unwiredClockTargets: Array<{ nodeId: string; portId: string }> = [];
   for (const node of nodes) {
-    if (node.blockId === 'ice_input_pin' || node.blockId === 'ice_output_pin' || node.blockId === 'ice_constant') continue;
+    if (
+      node.blockId === 'basic_info' ||
+      node.blockId === 'ice_input_pin' ||
+      node.blockId === 'ice_output_pin' ||
+      node.blockId === 'ice_constant'
+    ) continue;
     const ports = node.portsOverride || [];
     for (const p of ports) {
       if (p.direction === 'input' && p.type === 'clock') {

@@ -453,8 +453,17 @@ export function generateTopVerilog(
 
     if (CONNECTOR_BLOCK_IDS.has(def.id)) {
       if (def.id === 'basic_info') {
-        const noteText = String(node.parameterValues?.INFO || '').replace(/\r?\n/g, ' ');
-        instantiations.push(`  // Note (${node.instanceName}): ${noteText}`);
+        const noteLines = String(node.parameterValues?.INFO || '')
+          .replace(/\r?\n/g, '\n')
+          .split('\n')
+          .map((l) => l.trimEnd())
+          .filter((l) => l.length > 0);
+        if (noteLines.length > 0) {
+          instantiations.push(`  // Note (${node.instanceName}): ${noteLines[0]}`);
+          for (let i = 1; i < noteLines.length; i++) {
+            instantiations.push(`  //   ${noteLines[i]}`);
+          }
+        }
       } else {
         instantiations.push(`  // Physical I/O Mapping: ${node.titleOverride || def.title} (${node.instanceName})`);
       }
@@ -707,20 +716,34 @@ export function exportProjectToIceJson(
     design: {
       board: `colorlight-5a-75e-${project.boardRevision}`,
       graph: {
-        blocks: project.nodes.map((node) => ({
-          id: node.id,
-          type: `ecp5.${node.blockId}`,
-          position: { x: node.x, y: node.y },
-          size: { width: 296, height: 140 },
-          data: {
-            name: node.instanceName,
-            code: node.customVerilog || getIpBlock(node.blockId, customBlocks)?.verilogModule || '',
-            params: Object.entries(node.parameterValues).map(([name, value]) => ({
-              name,
-              value: String(value),
-            })),
-          },
-        })),
+        blocks: project.nodes.map((node) => {
+          if (node.blockId === 'basic_info') {
+            return {
+              id: node.id,
+              type: 'basic.info',
+              position: { x: node.x, y: node.y },
+              size: { width: node.width || 360, height: node.height || 200 },
+              data: {
+                info: String(node.parameterValues?.INFO || ''),
+                readonly: true,
+              },
+            };
+          }
+          return {
+            id: node.id,
+            type: `ecp5.${node.blockId}`,
+            position: { x: node.x, y: node.y },
+            size: { width: 296, height: 140 },
+            data: {
+              name: node.instanceName,
+              code: node.customVerilog || getIpBlock(node.blockId, customBlocks)?.verilogModule || '',
+              params: Object.entries(node.parameterValues).map(([name, value]) => ({
+                name,
+                value: String(value),
+              })),
+            },
+          };
+        }),
         wires: project.wires.map((w) => ({
           source: { block: w.sourceNodeId, port: w.sourcePortId },
           target: { block: w.targetNodeId, port: w.targetPortId },

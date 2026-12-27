@@ -11,7 +11,15 @@ import { INITIAL_PROJECTS } from '../src/data/sampleProjects';
 import { createDatabase } from '../src/db/index';
 import { createRepository } from '../src/db/repository';
 import { FpgaProject, IpBlockDefinition } from '../src/types/fpga';
-import { buildProjectSourceBundle, generateLpfContent, generateTopVerilog } from '../src/utils/codeGenerators';
+import {
+  CONNECTOR_BLOCK_IDS,
+  buildProjectSourceBundle,
+  exportProjectToIceJson,
+  generateLpfContent,
+  generateTopVerilog,
+} from '../src/utils/codeGenerators';
+import { lintVerilogSource } from '../src/utils/verilogLinter';
+import { extractVerilogSymbols, getVerilogCompletions } from '../src/utils/verilogAutocomplete';
 import { verifyProjectPreflight } from '../src/utils/rtlVerifier';
 import { getAllCatalogBlocks, getIpBlock } from '../src/data/ipCatalog';
 import {
@@ -361,8 +369,9 @@ describe('Icestudio (.ice) Real 1:1 Parser & Dependency Verilog Compiler', () =>
     });
 
     const proj = report.project;
-    // Exact blocks: 1 implicit clk_25m + 4 DFF + 4 LED + 1 Not + 1 Constant(500) + 1 Corazon_ms = 12 nodes
-    expect(proj.nodes).toHaveLength(12);
+    // Exact blocks: 1 implicit clk_25m + 4 DFF + 4 LED + 1 Not + 1 Constant(500) + 1 Corazon_ms = 12 hardware nodes + 1 Markdown note
+    expect(proj.nodes.filter((n) => n.blockId !== 'basic_info')).toHaveLength(12);
+    expect(proj.nodes.filter((n) => n.blockId === 'basic_info')).toHaveLength(1);
     expect(proj.nodes.some((n) => n.blockId === 'dp16kd_bram_4k')).toBe(false);
     expect(proj.nodes.some((n) => n.blockId === 'j19_inputs')).toBe(false);
     expect(proj.nodes.some((n) => n.blockId === 'ecppll')).toBe(false);
@@ -2262,5 +2271,289 @@ endmodule`,
     expect(wrapOwners.get('shared_helper')).toEqual(['ip/shared_helper.v']);
     expect(wrapBundle['ip/parent_wrap.v']).not.toMatch(/\bmodule\s+shared_leaf\b/);
     expect(wrapBundle['ip/parent_wrap_2.v']).not.toMatch(/\bmodule\s+shared_helper\b/);
+  });
+
+  it('imports, lays out, comments in Verilog, and round-trip exports Icestudio basic.info Markdown notes', () => {
+    const markdownNoteIce = JSON.stringify({
+      version: '1.2',
+      package: { name: '', version: '', description: '', author: '', image: '' },
+      design: {
+        board: 'alhambra-ii',
+        graph: {
+          blocks: [
+            {
+              id: 'efeb667d-ef29-4efd-b931-cd79118041b4',
+              type: 'basic.info',
+              data: {
+                info: '# Markdown example\n\nThis is an example of an information block written in markdown  \nJust doble-click on this note to edit it  \n\n## Font styles\n\nIn markdown you can write in **bold** or *italic* font very easily  \n\n### unordered\n\n* Item 1\n* Item 2\n  * Item 2a\n  * Item 2b\n\n### ordered\n\n1. Item 1\n1. Item 2\n1. Item 3\n   1. Item 3a\n   1. Item 3b\n   2. Item 3c\n',
+                readonly: true,
+              },
+              position: { x: 56, y: -8 },
+              size: { width: 616, height: 536 },
+            },
+          ],
+          wires: [],
+        },
+      },
+      dependencies: {},
+    });
+
+    const parsed = parseIceFile('markdown_note.ice', markdownNoteIce);
+    const { project } = migrateIceToEcp5WithReport(parsed, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    });
+
+    expect(project.nodes).toHaveLength(1);
+    const note = project.nodes[0];
+    expect(note.blockId).toBe('basic_info');
+    expect(note.width).toBe(620);
+    expect(note.height).toBe(540);
+    expect(String(note.parameterValues.INFO)).toContain('# Markdown example');
+    expect(String(note.parameterValues.INFO)).toContain('**bold**');
+
+    // No Verilog synthesis module emitted for basic_info; top.v only gets safe // comments
+    const bundle = buildProjectSourceBundle(project);
+    expect(Object.keys(bundle).filter((k) => k.startsWith('ip/'))).toEqual([]);
+    expect(bundle['top.v']).toContain('// Note (note_1): # Markdown example');
+    expect(bundle['top.v']).toContain('//     * Item 2a');
+
+    // Round-trip export preserves native Icestudio basic.info format & dimensions
+    const exported = exportProjectToIceJson(project);
+    expect(exported.design.graph.blocks).toHaveLength(1);
+    expect(exported.design.graph.blocks[0].type).toBe('basic.info');
+    expect(exported.design.graph.blocks[0].size).toEqual({ width: 620, height: 540 });
+    expect(exported.design.graph.blocks[0].data?.readonly).toBe(true);
+    expect(exported.design.graph.blocks[0].data?.info).toContain('### ordered');
+
+    // Re-importing exported JSON restores note width, height, and Markdown text
+    const reParsed = parseIceFile('markdown_note_rt.ice', JSON.stringify(exported));
+    const reProj = migrateIceToEcp5WithReport(reParsed, {
+      targetRevision: 'v8.2',
+      clockMode: 'direct_25m',
+      autoLpfHub75: false,
+      groupHierarchy: true,
+    }).project;
+    expect(reProj.nodes[0].blockId).toBe('basic_info');
+    expect(reProj.nodes[0].width).toBe(620);
+    expect(reProj.nodes[0].height).toBe(540);
+
+    // Tidy layout keeps notes cleanly above hardware blocks
+    const mixed = computeCompactTidyLayout(
+      [
+        {
+          id: 'hw_1',
+          blockId: 'ice_bit_1',
+          instanceName: 'bit1',
+          x: 40,
+          y: 40,
+          parameterValues: {},
+        },
+        note,
+      ],
+      [],
+      () => 120
+    );
+    const laidNote = mixed.find((n) => n.id === note.id)!;
+    const laidHw = mixed.find((n) => n.id === 'hw_1')!;
+    expect(laidHw.y).toBeGreaterThanOrEqual(laidNote.y + (laidNote.height || 0));
+  });
+
+  it('lints Verilog source in real time for typos, undeclared signals, missing semicolons, delimiters, and invalid literals with zero catalog false positives', () => {
+    // 1. Clean ice_code_1 example produces zero diagnostics
+    const cleanCode = `module ice_code_1 (
+  output wire o3,
+  output wire o2,
+  output wire o1,
+  output wire o0
+);
+  //-- Assigning individual bits
+  assign o3 = 0;
+  assign o2 = 1;
+  assign o1 = 1;
+  assign o0 = 0;
+endmodule`;
+    expect(lintVerilogSource(cleanCode)).toEqual([]);
+
+    // 2. Misspelled keywords & port modifiers
+    const typoDiags = lintVerilogSource(`moduel ice_code_1 (
+  ouptut wrie o3,
+  output wire o2,
+);
+  asign o3 = 0;
+endmoduel`);
+    expect(typoDiags.some((d) => d.line === 1 && d.suggestion === 'module')).toBe(true);
+    expect(typoDiags.some((d) => d.line === 2 && d.suggestion === 'output')).toBe(true);
+    expect(typoDiags.some((d) => d.line === 2 && d.suggestion === 'wire')).toBe(true);
+    expect(typoDiags.some((d) => d.line === 5 && d.suggestion === 'assign')).toBe(true);
+    expect(typoDiags.some((d) => d.line === 6 && d.suggestion === 'endmodule')).toBe(true);
+
+    // 3. Trailing comma, missing semicolon, non-blocking in assign, invalid literal, undeclared signal typo hint
+    const semanticDiags = lintVerilogSource(`module test_err (
+  input  wire clk_in,
+  output wire led_out,
+);
+  reg r_state;
+  assign clk_in = 1'b0;
+  assign r_state = 1'b1;
+  assign led_out <= 1'b2;
+  assign led_out = clk_inn
+endmodule`);
+    expect(semanticDiags.some((d) => d.code === 'trailing-comma' && d.line === 3)).toBe(true);
+    expect(semanticDiags.some((d) => d.code === 'assign-to-input' && d.line === 6)).toBe(true);
+    expect(semanticDiags.some((d) => d.code === 'assign-to-reg' && d.line === 7)).toBe(true);
+    expect(semanticDiags.some((d) => d.code === 'nonblocking-in-assign' && d.line === 8)).toBe(true);
+    expect(semanticDiags.some((d) => d.code === 'invalid-literal-digit' && d.line === 8)).toBe(true);
+    expect(semanticDiags.some((d) => d.code === 'missing-semicolon' && d.line === 9)).toBe(true);
+
+    const rhsHint = lintVerilogSource(`module rhs_typo (
+  input  wire clk_in,
+  output wire led_out
+);
+  assign led_out = clk_inn;
+endmodule`);
+    expect(
+      rhsHint.some((d) => d.code === 'undeclared-signal' && d.line === 5 && d.suggestion === 'clk_in')
+    ).toBe(true);
+
+    // 4. Unclosed delimiters, begin/end, comment, and string
+    const blockErrs = lintVerilogSource(`module blk_err (
+  input  wire clk,
+  output reg  q
+);
+  always @(posedeg clk) begin
+    q <= (clk & 1'b1;
+endmodule`);
+    expect(blockErrs.some((d) => d.code === 'keyword-typo' && d.suggestion === 'posedge')).toBe(true);
+    expect(blockErrs.some((d) => d.code === 'missing-end')).toBe(true);
+    expect(blockErrs.some((d) => d.code === 'unclosed-delimiter')).toBe(true);
+
+    const lexicalErrs = lintVerilogSource(`module lex_err (
+  output wire q
+);
+  parameter S = "unterminated
+  /* unclosed comment`);
+    expect(lexicalErrs.some((d) => d.code === 'unclosed-string' && d.line === 4)).toBe(true);
+    expect(lexicalErrs.some((d) => d.code === 'unclosed-comment' && d.line === 5)).toBe(true);
+
+    // 5. Zero false-positive errors across every non-connector IP catalog block
+    for (const block of getAllCatalogBlocks()) {
+      if (CONNECTOR_BLOCK_IDS.has(block.id)) continue;
+      const errs = lintVerilogSource(block.verilogModule).filter((d) => d.severity === 'error');
+      expect(errs, `Unexpected linter error in catalog block ${block.id}`).toEqual([]);
+    }
+
+    // 6. Strict statement-level validation catches arbitrary garbage lines everywhere
+    const ecppll = getAllCatalogBlocks().find((b) => b.id === 'ecppll')!;
+    const ecppllBroken = ecppll.verilogModule.replace(
+      'endmodule',
+      '  wumbo wumbo he1219849\nendmodule'
+    );
+    const ecppllErrs = lintVerilogSource(ecppllBroken).filter((d) => d.severity === 'error');
+    expect(ecppllErrs.some((d) => d.code === 'syntax-error' && d.line === 61)).toBe(true);
+
+    const outsideErrs = lintVerilogSource(
+      `module m(input wire a, output wire b);\n  assign b = a;\nendmodule\nwumbo wumbo`
+    );
+    expect(outsideErrs.some((d) => d.code === 'syntax-error' && d.line === 4)).toBe(true);
+
+    const procInModErrs = lintVerilogSource(
+      `module m(input wire a, output wire b);\n  b = a;\nendmodule`
+    );
+    expect(procInModErrs.some((d) => d.code === 'procedural-in-module' && d.line === 2)).toBe(true);
+
+    const validSingleLineAlways = lintVerilogSource(
+      `module m(input wire a, output reg b);\n  always @(*) b = a;\nendmodule`
+    ).filter((d) => d.severity === 'error');
+    expect(validSingleLineAlways).toEqual([]);
+
+    const insideAlwaysGarbage = lintVerilogSource(
+      `module m(input wire clk, input wire a, output reg b);\n  always @(posedge clk) begin\n    wumbo wumbo he1219849\n    b <= a;\n  end\nendmodule`
+    );
+    expect(insideAlwaysGarbage.some((d) => d.code === 'syntax-error' && d.line === 3)).toBe(true);
+
+    const validWithAttr = lintVerilogSource(
+      `module m(input wire a, output wire b);\n  (* keep = "true" *) wire x;\n  assign x = a;\n  assign b = x;\nendmodule`
+    ).filter((d) => d.severity === 'error');
+    expect(validWithAttr).toEqual([]);
+  });
+
+  it('provides grounded Verilog-2001 autocomplete suggestions and validates /api/ai/verilog-edit inputs', async () => {
+    const code = `module demo_cnt #(
+  parameter integer WIDTH = 8
+) (
+  input  wire             clk_in,
+  output reg  [WIDTH-1:0] cnt_out
+);
+  wire tick_en;
+  assign tick_en = 1'b1;
+  always @(posedge clk_in) begin
+    cnt_out <= cnt_out + 1'b1;
+  end
+endmodule`;
+
+    // Local declared symbols extracted cleanly
+    const syms = extractVerilogSymbols(code).map((s) => s.label);
+    expect(syms).toContain('WIDTH');
+    expect(syms).toContain('clk_in');
+    expect(syms).toContain('cnt_out');
+    expect(syms).toContain('tick_en');
+
+    // Prefix completion prioritizes local symbol
+    const prefixSrc = code.replace('cnt_out +', 'cnt_ +');
+    const c1 = getVerilogCompletions(prefixSrc, prefixSrc.indexOf('cnt_') + 4);
+    expect(c1.items.some((i) => i.label === 'cnt_out' && i.kind === 'port')).toBe(true);
+
+    // Compiler directive completion
+    const dirRes = getVerilogCompletions('`if', 3);
+    expect(dirRes.items.some((i) => i.label === '`ifdef')).toBe(true);
+    expect(dirRes.items.some((i) => i.label === '`ifndef')).toBe(true);
+
+    // System function completion
+    const sysRes = getVerilogCompletions('$cl', 3);
+    expect(sysRes.items.some((i) => i.label === '$clog2')).toBe(true);
+
+    // ECP5 primitive pin completion (EHXPLLL)
+    const pllSrc = `module p (input wire clki, output wire clkop);\n  EHXPLLL u0 (\n    .CLK\n  );\nendmodule`;
+    const pllRes = getVerilogCompletions(pllSrc, pllSrc.indexOf('.CLK') + 4);
+    expect(pllRes.items.some((i) => i.label === '.CLKI')).toBe(true);
+    expect(pllRes.items.some((i) => i.label === '.CLKOP')).toBe(true);
+
+    // No suggestions inside comments or strings
+    const commentSrc = `// cnt_`;
+    expect(getVerilogCompletions(commentSrc, commentSrc.length).items).toEqual([]);
+    const strSrc = `parameter S = "clk_`;
+    expect(getVerilogCompletions(strSrc, strSrc.length).items).toEqual([]);
+
+    // API input validation for /api/ai/verilog-edit
+    const db = createDatabase(':memory:');
+    const repo = createRepository(db);
+    const app = createApp(repo);
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const base = `http://127.0.0.1:${port}`;
+
+      const emptyInstr = await fetch(`${base}/api/ai/verilog-edit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instruction: '   ', code }),
+      });
+      expect(emptyInstr.status).toBe(400);
+
+      const missingCode = await fetch(`${base}/api/ai/verilog-edit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instruction: 'add reset' }),
+      });
+      expect(missingCode.status).toBe(400);
+    } finally {
+      server.close();
+      db.sqlite.close();
+    }
   });
 });

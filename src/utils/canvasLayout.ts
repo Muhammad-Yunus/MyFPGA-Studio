@@ -65,6 +65,43 @@ export function computeCompactTidyLayout(
 ): CanvasNode[] {
   if (nodes.length === 0) return nodes;
 
+  const noteNodes = nodes.filter((n) => n.blockId === 'basic_info');
+  if (noteNodes.length > 0) {
+    const hwNodes = nodes.filter((n) => n.blockId !== 'basic_info');
+    const laidOutHw =
+      hwNodes.length > 0
+        ? computeCompactTidyLayout(hwNodes, wires, getNodeHeightFn, nodeWidth)
+        : [];
+    let noteCursorX = 40;
+    let noteRowY = 40;
+    let rowMaxH = 0;
+    const maxRowWidth = 1400;
+    const laidOutNotes: CanvasNode[] = [];
+    for (const note of noteNodes) {
+      const nw = snapToSchematicGrid(note.width ?? 360, SCHEMATIC_GRID_SIZE);
+      const nh = snapToSchematicGrid(note.height ?? 180, SCHEMATIC_GRID_SIZE);
+      if (noteCursorX > 40 && noteCursorX + nw > maxRowWidth) {
+        noteCursorX = 40;
+        noteRowY = snapToSchematicGrid(noteRowY + rowMaxH + 40, SCHEMATIC_GRID_SIZE);
+        rowMaxH = 0;
+      }
+      laidOutNotes.push({ ...note, x: noteCursorX, y: noteRowY });
+      noteCursorX = snapToSchematicGrid(noteCursorX + nw + 40, SCHEMATIC_GRID_SIZE);
+      rowMaxH = Math.max(rowMaxH, nh);
+    }
+    const notesBottom = snapToSchematicGrid(noteRowY + rowMaxH + 60, SCHEMATIC_GRID_SIZE);
+    const minHwY =
+      laidOutHw.length > 0 ? Math.min(...laidOutHw.map((n) => n.y)) : notesBottom;
+    const shiftY =
+      laidOutHw.length > 0 && minHwY < notesBottom
+        ? snapToSchematicGrid(notesBottom - minHwY, SCHEMATIC_GRID_SIZE)
+        : 0;
+    const byId = new Map<string, CanvasNode>();
+    for (const n of laidOutNotes) byId.set(n.id, n);
+    for (const n of laidOutHw) byId.set(n.id, shiftY > 0 ? { ...n, y: n.y + shiftY } : n);
+    return nodes.map((n) => byId.get(n.id) || n);
+  }
+
   const nodeMap = new Map<string, CanvasNode>();
   nodes.forEach((n) => nodeMap.set(n.id, n));
 
