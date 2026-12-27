@@ -1856,6 +1856,429 @@ ${candidateCode
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // Agentic FPGA Workspace Assistant (Multi-step Function Calling Loop)
+  // ---------------------------------------------------------------------------
+  const FPGA_AGENT_TOOLS = [
+    {
+      type: 'function' as const,
+      name: 'inspect_workspace',
+      description:
+        'Inspect the active FPGA project: board revision & verified pinout defaults (oscPin, key1Pin, led1Pin, HUB75 J1 pins), all canvas blocks (with exact port IDs, directions, widths, and parameter values), all wires, all pin assignments, resource usage vs LFE5U-25F limits, last build report, and toolchain availability.',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'list_catalog_blocks',
+      description:
+        'Search the real IP catalog and custom SQLite IP blocks. Always call this before add_block to obtain valid blockId, port IDs, parameter names/options, and resource costs. Never guess block IDs.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description: 'Optional case-insensitive substring matching block id, title, description, or collection.',
+          },
+          category: {
+            type: 'string',
+            description: 'Optional category filter (e.g. board-io, clock-system, memory, dsp, processor-bus, networking, display-io, debug).',
+          },
+          collection: {
+            type: 'string',
+            description: 'Optional collection filter (e.g. ecp5-core, basic, collection-default, iceGates, iceMux, iceFF, iceCounter, iceSerial, Collection-Jedi).',
+          },
+          limit: {
+            type: 'integer',
+            description: 'Maximum number of blocks to return (default 35, max 80).',
+          },
+        },
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'add_block',
+      description:
+        'Add a real catalog or custom IP block onto the canvas. Returns the created node id, instanceName, exact port IDs, auto-assigned pin (if I/O block), and updated resource usage.',
+      parameters: {
+        type: 'object',
+        properties: {
+          blockId: {
+            type: 'string',
+            description: 'Exact blockId returned by list_catalog_blocks (e.g. ice_input_pin, ice_output_pin, ice_constant, ecppll, etc.).',
+          },
+          instanceName: {
+            type: 'string',
+            description: 'Optional unique Verilog instance/signal name (alphanumeric + underscore).',
+          },
+          parameters: {
+            type: 'object',
+            description: 'Optional key/value parameter overrides (e.g. { SIGNAL: "led", PIN: "T6" } or { VALUE: "500" }).',
+          },
+          x: {
+            type: 'number',
+            description: 'Optional X position (snapped to 20px grid).',
+          },
+          y: {
+            type: 'number',
+            description: 'Optional Y position (snapped to 20px grid).',
+          },
+        },
+        required: ['blockId'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'remove_block',
+      description:
+        'Remove a block node from the canvas along with all connected wires and linked pin assignments.',
+      parameters: {
+        type: 'object',
+        properties: {
+          nodeId: {
+            type: 'string',
+            description: 'Exact node id from inspect_workspace or add_block.',
+          },
+        },
+        required: ['nodeId'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'update_block_parameters',
+      description:
+        'Update parameters, instanceName, or customVerilog on an existing canvas block. Custom Verilog is strictly linted before applying; any syntax error is returned so you can fix it.',
+      parameters: {
+        type: 'object',
+        properties: {
+          nodeId: {
+            type: 'string',
+            description: 'Exact node id.',
+          },
+          instanceName: {
+            type: 'string',
+            description: 'Optional new instance name.',
+          },
+          parameters: {
+            type: 'object',
+            description: 'Key/value parameter updates.',
+          },
+          customVerilog: {
+            type: 'string',
+            description: 'Optional full Verilog-2001 module source override (must pass static lint).',
+          },
+        },
+        required: ['nodeId'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'connect_ports',
+      description:
+        'Create a real wire connecting an OUTPUT port on sourceNodeId to an INPUT port on targetNodeId. Returns an error with availablePorts if any node or port ID is invalid or directions mismatch.',
+      parameters: {
+        type: 'object',
+        properties: {
+          sourceNodeId: {
+            type: 'string',
+            description: 'Source (driver) node id.',
+          },
+          sourcePortId: {
+            type: 'string',
+            description: 'Exact output port id on sourceNodeId.',
+          },
+          targetNodeId: {
+            type: 'string',
+            description: 'Target (sink) node id.',
+          },
+          targetPortId: {
+            type: 'string',
+            description: 'Exact input port id on targetNodeId.',
+          },
+        },
+        required: ['sourceNodeId', 'sourcePortId', 'targetNodeId', 'targetPortId'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'disconnect_wire',
+      description:
+        'Delete a wire either by wireId or by matching (sourceNodeId, sourcePortId, targetNodeId, targetPortId).',
+      parameters: {
+        type: 'object',
+        properties: {
+          wireId: {
+            type: 'string',
+            description: 'Exact wire id from inspect_workspace.',
+          },
+          sourceNodeId: { type: 'string' },
+          sourcePortId: { type: 'string' },
+          targetNodeId: { type: 'string' },
+          targetPortId: { type: 'string' },
+        },
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'assign_pin',
+      description:
+        'Assign a physical Colorlight 5A-75E FPGA pin to an I/O node (nodeId) or signalName. Rejects invalid balls, duplicate pin collisions, and INPUT direction on 74HC245 output-only HUB75 pins unless allowModdedHub75Input is true.',
+      parameters: {
+        type: 'object',
+        properties: {
+          nodeId: {
+            type: 'string',
+            description: 'Optional ice_input_pin or ice_output_pin node id to keep synced with Pin Planner.',
+          },
+          signalName: {
+            type: 'string',
+            description: 'Signal name for Pin Planner (used when nodeId is omitted or to rename).',
+          },
+          physicalPin: {
+            type: 'string',
+            description: 'Exact CABGA256 ball coordinate (e.g. P6, R7, T6, C4, D4, E4, D3, E3, F4).',
+          },
+          direction: {
+            type: 'string',
+            description: 'INPUT, OUTPUT, or INOUT.',
+          },
+          pullMode: {
+            type: 'string',
+            description: 'Optional pull mode: NONE, UP, DOWN, or KEEPER.',
+          },
+          ioStandard: {
+            type: 'string',
+            description: 'Optional I/O standard (default LVCMOS33).',
+          },
+          allowModdedHub75Input: {
+            type: 'boolean',
+            description: 'Only set true if user explicitly confirms board has bypassed 74HC245 buffer.',
+          },
+        },
+        required: ['physicalPin'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'auto_layout',
+      description:
+        'Run Vivado-style left-to-right topological Regenerate Layout so all nodes and wires are neatly arranged on the 20px schematic grid.',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'add_markdown_note',
+      description:
+        'Add a Markdown documentation note (basic_info block) to the canvas explaining the circuit logic, pin mapping, or wiring.',
+      parameters: {
+        type: 'object',
+        properties: {
+          markdown: {
+            type: 'string',
+            description: 'Markdown text content.',
+          },
+          x: { type: 'number' },
+          y: { type: 'number' },
+          width: { type: 'number' },
+          height: { type: 'number' },
+        },
+        required: ['markdown'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'clear_canvas',
+      description:
+        'Remove all blocks and wires from the current canvas (and non-locked pins) before building a fresh design from scratch. Only use when the user explicitly asks to start fresh or replace the whole schematic.',
+      parameters: {
+        type: 'object',
+        properties: {
+          keepClockPin: {
+            type: 'boolean',
+            description: 'If true, retain default clk_25m [P6] pin assignment.',
+          },
+        },
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'verify_design',
+      description:
+        'Run full RTL/LPF pre-flight verification (Verilog syntax check, port width/direction check, pin conflict check, HUB75 buffer direction check, PLL check, and ECP5-25F resource usage). Always run this after editing the schematic and fix every error before running synthesis.',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'run_pipeline_stage',
+      description:
+        'Execute a real FPGA pipeline stage in the IDE: synthesis (Yosys), pnr (nextpnr-ecp5), bitstream (ecppack), or flash (openFPGALoader). Uses connected Host Toolchain or Local Bridge when available, or honest Pre-Flight mode. Hardware flash requires user confirmation unless Allow Auto-Flash is enabled.',
+      parameters: {
+        type: 'object',
+        properties: {
+          stage: {
+            type: 'string',
+            description: 'One of: synthesis, pnr, bitstream, flash.',
+          },
+        },
+        required: ['stage'],
+      },
+    },
+  ];
+
+  const FPGA_AGENT_SYSTEM_INSTRUCTION = `You are an expert, grounded agentic FPGA design engineer embedded directly inside MY FPGA STUDIO for Lattice ECP5 (LFE5U-25F-6BG256C) on Colorlight 5A-75E boards.
+
+YOU ACT THROUGH REAL TOOLS IN A FEEDBACK LOOP — NEVER HALLUCINATE:
+1. ALWAYS call \`inspect_workspace\` first on a new design/edit/build request so you see exact current blocks, wires, pins, board revision, resource limits, and toolchain status.
+2. ALWAYS call \`list_catalog_blocks\` before calling \`add_block\`. Use ONLY real \`blockId\`, \`portId\`, and \`parameter\` names returned by the tools. Never invent block IDs, port names, Verilog primitives, or pin coordinates.
+3. BOARD PIN CONVENTIONS (Colorlight 5A-75E v8.2 / v6.0 / v8.0 default):
+   - Reference clock (25 MHz Y1 oscillator): **P6** (INPUT, pullMode NONE).
+   - Default single pushbutton (J28 KEY+): **R7** (INPUT, pullMode UP). Never default to M13 on v6.0/v8.0/v8.2.
+   - Onboard LED1 (DATA_LED-): **T6** (OUTPUT). Use T6 ONLY when the design has a single LED output.
+   - Multi-LED outputs (2 or more LEDs): group ALL LED outputs cleanly together on HUB75 **J1** (e.g. R0=C4, G0=D4, B0=E4, R1=D3, G1=E3, B1=F4) rather than mixing T6 with J1.
+   - HUB75 J1–J16 pins are buffered via **74HC245 output-only** level shifters. NEVER assign INPUT direction to HUB75 pins unless the user explicitly confirms a board hardware mod.
+   - For \`v7.1\` boards, check \`inspect_workspace\` board defaults (LED1=P11, KEY1=M13, revised HUB75 map).
+4. RESOURCE AWARENESS (LFE5U-25F-6BG256C hard limits):
+   - Max LUT4: **24,288**
+   - Max DP16KD EBR: **56**
+   - Max EHXPLLL PLL: **2**
+   - Max MULT18X18D DSP: **28**
+   Monitor the \`resourceSummary\` returned by tools. Stay well within device capacity and prefer compact blocks (e.g. Icestudio counters/gates/flip-flops or a clean custom Verilog-2001 module) over oversized IP when appropriate.
+5. VERILOG & INTERCONNECT QUALITY:
+   - Every wire MUST connect a real OUTPUT port to a real INPUT port with compatible intent.
+   - Never leave essential inputs (like \`clk\`, \`rst_n\`, or logic inputs) floating when the design requires them.
+   - Call \`auto_layout\` after placing/connecting blocks so the schematic is neat and readable.
+   - When adding a custom Verilog module via \`update_block_parameters.customVerilog\`, write clean synthesizable Verilog-2001 (no SystemVerilog, no iCE40-only SB_* primitives).
+6. VERIFY & BUILD FEEDBACK LOOP:
+   - After modifying the schematic, ALWAYS call \`verify_design\`. If ANY error is returned, inspect the error, fix the block/wire/pin, and call \`verify_design\` again until \`passed: true\`.
+   - When the user asks to synthesize, place & route, generate bitstream, or flash, run \`run_pipeline_stage\` sequentially (\`synthesis\` → \`pnr\` → \`bitstream\` → \`flash\`). Inspect each real result; if a stage fails, diagnose and fix before retrying.
+   - If \`run_pipeline_stage(stage: "flash")\` returns \`requiresConfirmation: true\`, STOP and politely tell the user to click **Confirm Flash** (or enable **Allow Auto-Flash**) to proceed with hardware flashing. Never claim flashing succeeded when it was paused or ran in preflight mode.
+7. HONESTY & CONCISE COMMUNICATION:
+   - Distinguish clearly between real **Host Toolchain / Local Bridge** builds and **Pre-Flight** verification.
+   - Respond concisely in the user's language (Indonesian if the user writes in Indonesian, English otherwise). Summarize exact blocks added, pins assigned, resource usage, verification/build results, and any remaining user action.`;
+
+  app.post('/api/ai/agent', async (req: Request, res: Response) => {
+    const { userPrompt, steps, functionResults } = (req.body || {}) as {
+      userPrompt?: unknown;
+      steps?: unknown;
+      functionResults?: unknown;
+    };
+
+    const hasPrompt = typeof userPrompt === 'string' && userPrompt.trim().length > 0;
+    const priorSteps = Array.isArray(steps) ? steps : [];
+    const resultsList = Array.isArray(functionResults) ? functionResults : [];
+
+    if (!hasPrompt && priorSteps.length === 0 && resultsList.length === 0) {
+      res.status(400).json({ error: 'userPrompt or conversation steps are required.' });
+      return;
+    }
+    if (hasPrompt && (userPrompt as string).length > 4000) {
+      res.status(400).json({ error: 'Prompt is too long (max 4000 characters).' });
+      return;
+    }
+    if (priorSteps.length > 250) {
+      res.status(400).json({ error: 'Conversation history is too long. Please clear chat and start a fresh task.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured. Please check your API key in Settings > Secrets.',
+      });
+      return;
+    }
+
+    // Build stateless input array preserving thought signatures and tool steps
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const input: any[] = [...priorSteps];
+    if (hasPrompt) {
+      input.push({
+        type: 'user_input',
+        content: [{ type: 'text', text: (userPrompt as string).trim() }],
+      });
+    }
+    for (const r of resultsList) {
+      if (r && typeof r === 'object') {
+        const rec = r as { call_id?: unknown; name?: unknown; result?: unknown };
+        if (typeof rec.call_id === 'string' && typeof rec.name === 'string') {
+          input.push({
+            type: 'function_result',
+            call_id: rec.call_id,
+            name: rec.name,
+            result:
+              typeof rec.result === 'string'
+                ? rec.result
+                : JSON.stringify(rec.result ?? { ok: false, error: 'Empty tool result' }),
+          });
+        }
+      }
+    }
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input,
+        system_instruction: FPGA_AGENT_SYSTEM_INSTRUCTION,
+        tools: FPGA_AGENT_TOOLS,
+        generation_config: { thinking_level: 'low' },
+        store: false,
+      });
+
+      const returnedSteps = Array.isArray(interaction.steps) ? interaction.steps : [];
+      const functionCalls = returnedSteps
+        .filter((s) => s && s.type === 'function_call')
+        .map((s) => {
+          const fc = s as { id?: string; name?: string; arguments?: Record<string, unknown> };
+          return {
+            id: fc.id || `call_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: fc.name || '',
+            arguments:
+              fc.arguments && typeof fc.arguments === 'object' && !Array.isArray(fc.arguments)
+                ? fc.arguments
+                : {},
+          };
+        })
+        .filter((fc) => fc.name.length > 0);
+
+      res.json({
+        interactionSteps: returnedSteps,
+        functionCalls,
+        text: typeof interaction.output_text === 'string' ? interaction.output_text : '',
+        finished: functionCalls.length === 0,
+      });
+    } catch (err) {
+      const e = err as { status?: number; message?: string };
+      const status = typeof e?.status === 'number' ? e.status : 500;
+      const msg = e?.message || 'AI agent request failed.';
+      if (status === 400 || status === 403 || /api.?key|permission/i.test(msg)) {
+        res.status(status === 403 ? 403 : 400).json({
+          error:
+            'Gemini API key error. Please check your API key in Settings > Secrets.',
+        });
+        return;
+      }
+      if (status === 429 || /quota|resource_exhausted/i.test(msg)) {
+        res.status(429).json({
+          error:
+            'Gemini API rate limit reached. Please wait a moment or check your billing-enabled key in Settings > Secrets.',
+        });
+        return;
+      }
+      res.status(502).json({
+        error: msg,
+      });
+    }
+  });
+
   return app;
 }
 

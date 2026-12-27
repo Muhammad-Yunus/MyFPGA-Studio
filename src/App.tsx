@@ -13,6 +13,7 @@ import {
   LayoutGrid,
   Loader2,
   PanelLeftClose,
+  Sparkles,
   Upload,
 } from 'lucide-react';
 import { AppLogoIcon } from './components/AppLogoIcon';
@@ -44,6 +45,8 @@ import { verifyProjectPreflight } from './utils/rtlVerifier';
 import { parseToolchainLogs } from './utils/verilogParser';
 import { BridgeModal } from './components/BridgeModal';
 import { NewProjectModal } from './components/NewProjectModal';
+import { AiAgentPanel } from './components/AiAgentPanel';
+import { AgentPipelineStageResult } from './utils/aiAgentExecutor';
 import { ProjectsView } from './views/ProjectsView';
 import { CanvasWorkspaceView } from './views/CanvasWorkspaceView';
 import { PinPlannerView } from './views/PinPlannerView';
@@ -188,6 +191,7 @@ export default function App() {
 
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'dirty' | 'error'>('saved');
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const saveTimerRef = useRef<number | null>(null);
@@ -1484,6 +1488,323 @@ export default function App() {
     setRunningStage(null);
   };
 
+  const handleRunStageForAgent = useCallback(
+    async (
+      stage: PipelineStageId,
+      projectOverride: FpgaProject
+    ): Promise<AgentPipelineStageResult> => {
+      const targetProj = projectOverride;
+      const preflight = verifyProjectPreflight(targetProj, customIpBlocks);
+      const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+      if (!preflight.passed) {
+        updateProjectById(targetProj.id, (p) => ({
+          ...p,
+          buildReport: {
+            ...p.buildReport,
+            status: 'error',
+            runner: 'preflight',
+            lastRunAt: nowStr,
+            stageStates: {
+              ...deriveStageStates(p.buildReport),
+              [stage]: 'error',
+            },
+            diagnostics: preflight.diagnostics,
+            logs: {
+              ...p.buildReport.logs,
+              yosys: preflight.yosysLines,
+              nextpnr: stage === 'synthesis' ? [] : preflight.nextpnrLines,
+            },
+          },
+        }));
+        return {
+          ok: false,
+          stage,
+          runner: 'preflight',
+          status: 'error',
+          diagnostics: preflight.diagnostics,
+          logTail: [...preflight.yosysLines, ...preflight.nextpnrLines].slice(-20),
+          error: 'Pre-flight verification failed with RTL/LPF errors.',
+        };
+      }
+
+      const board = COLORLIGHT_BOARDS[targetProj.boardRevision];
+      setCanvasDockTab(stage);
+
+      // Flash uses existing host flash endpoint when available
+      if (stage === 'flash') {
+        if (!bridge.hostToolchainAvailable) {
+          return {
+            ok: false,
+            stage: 'flash',
+            runner: bridge.connected ? 'local-bridge' : 'preflight',
+            status: 'error',
+            logTail: [
+              '[INFO] Host openFPGALoader not available. Connect Local Bridge or click Flash toolbar button manually.',
+            ],
+            error: bridge.connected
+              ? 'Local Bridge flash must be triggered via the Flash toolbar button or Confirm Flash.'
+              : 'Host openFPGALoader not found. Connect Local Bridge to flash hardware.',
+          };
+        }
+
+        setRunningStage('flash');
+        try {
+          await ensureProjectPersisted(targetProj);
+          const res = await fetch('/api/toolchain/flash', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+            body: JSON.stringify({
+              projectId: targetProj.id,
+              mode: flashOptions.mode,
+              cable: flashOptions.cable,
+              freqHz: flashOptions.freqHz ?? 100000,
+              pins: flashOptions.pins?.trim() || undefined,
+              cableIndex: flashOptions.cableIndex ?? undefined,
+              icestudioCompat: Boolean(flashOptions.icestudioCompat),
+              stream: true,
+            }),
+          });
+          const data = await consumeToolchainStream<{
+            success?: boolean;
+            error?: string;
+            logs?: string[];
+            hints?: DiagnosticHint[];
+          }>(res, targetProj.id);
+          const ok = Boolean(res.ok && data?.success);
+          const logs = data?.logs || (data?.error ? [`[ERROR] ${data.error}`] : []);
+          updateProjectById(targetProj.id, (p) => ({
+            ...p,
+            buildReport: {
+              ...p.buildReport,
+              lastRunAt: nowStr,
+              stageStates: {
+                ...deriveStageStates(p.buildReport),
+                flash: ok ? 'success' : 'error',
+              },
+              hardwareHints: data?.hints || [],
+              logs: { ...p.buildReport.logs, openFPGALoader: logs },
+            },
+          }));
+          setConsoleMsg(ok ? 'AI Agent: Hardware flash complete.' : 'AI Agent: Hardware flash failed.');
+          await refreshBuildJobs(targetProj.id);
+          return {
+            ok,
+            stage: 'flash',
+            runner: 'host-toolchain',
+            status: ok ? 'success' : 'error',
+            hints: data?.hints,
+            logTail: logs.slice(-20),
+            error: ok ? undefined : data?.error || 'Hardware flash failed.',
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Flash request failed.';
+          return {
+            ok: false,
+            stage: 'flash',
+            runner: 'host-toolchain',
+            status: 'error',
+            logTail: [`[ERROR] ${msg}`],
+            error: msg,
+          };
+        } finally {
+          setRunningStage(null);
+        }
+      }
+
+      // Synthesis / PnR / Bitstream on Host Toolchain
+      if (bridge.hostToolchainAvailable) {
+        setRunningStage(stage);
+        try {
+          await ensureProjectPersisted(targetProj);
+          const res = await fetch('/api/toolchain/stage', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+            body: JSON.stringify({
+              stage,
+              projectId: targetProj.id,
+              freq: preflight.targetFreqMhz,
+              pkg: board.package,
+              speedGrade: board.speedGrade,
+              files: preflight.generatedFiles,
+              stream: true,
+            }),
+          });
+          const data = await consumeToolchainStream<{
+            success?: boolean;
+            error?: string;
+            hints?: DiagnosticHint[];
+            metrics?: ReturnType<typeof parseToolchainLogs>;
+            logs?: FpgaProject['buildReport']['logs'];
+          }>(res, targetProj.id);
+
+          if (res.ok && data?.logs) {
+            const ok = Boolean(data.success);
+            updateProjectById(targetProj.id, (p) => {
+              const prevStates = deriveStageStates(p.buildReport);
+              return {
+                ...p,
+                buildReport: {
+                  ...p.buildReport,
+                  status: ok ? 'success' : 'error',
+                  runner: 'host-toolchain',
+                  lastRunAt: nowStr,
+                  stageStates: {
+                    synthesis:
+                      stage === 'synthesis'
+                        ? ok
+                          ? 'success'
+                          : 'error'
+                        : data.logs!.yosys.length > 0
+                        ? ok || data.logs!.nextpnr.length > 0
+                          ? 'success'
+                          : 'error'
+                        : prevStates.synthesis,
+                    pnr:
+                      stage === 'synthesis'
+                        ? 'idle'
+                        : stage === 'pnr'
+                        ? ok
+                          ? 'success'
+                          : 'error'
+                        : data.logs!.nextpnr.length > 0 || ok
+                        ? 'success'
+                        : prevStates.pnr,
+                    bitstream:
+                      stage === 'bitstream' ? (ok ? 'success' : 'error') : 'idle',
+                    flash: stage === 'synthesis' || stage === 'pnr' ? 'idle' : prevStates.flash,
+                  },
+                  targetFreqMhz: preflight.targetFreqMhz,
+                  achievedFreqMhz: stage === 'synthesis' ? 0 : data.metrics?.achievedFreqMhz || 0,
+                  lutsUsed: data.metrics?.lutsUsed || p.buildReport.lutsUsed,
+                  ebrUsed: data.metrics?.ebrUsed || 0,
+                  pllUsed: data.metrics?.pllUsed || 0,
+                  wnsNs: stage === 'synthesis' ? 0 : data.metrics?.wnsNs || 0,
+                  tnsNs: stage === 'synthesis' ? 0 : data.metrics?.tnsNs || 0,
+                  bitstreamBytes: stage === 'bitstream' ? data.metrics?.bitstreamBytes || 0 : 0,
+                  criticalPaths: stage === 'synthesis' ? [] : data.metrics?.criticalPaths || [],
+                  diagnostics: preflight.diagnostics,
+                  hardwareHints: data.hints || [],
+                  logs: {
+                    yosys: data.logs!.yosys.length > 0 ? data.logs!.yosys : p.buildReport.logs.yosys,
+                    nextpnr: stage === 'synthesis' ? [] : data.logs!.nextpnr.length > 0 ? data.logs!.nextpnr : p.buildReport.logs.nextpnr,
+                    ecppack: stage === 'bitstream' ? data.logs!.ecppack : [],
+                    openFPGALoader: data.logs!.openFPGALoader.length > 0 ? data.logs!.openFPGALoader : p.buildReport.logs.openFPGALoader,
+                  },
+                },
+              };
+            });
+            setConsoleMsg(
+              ok
+                ? `AI Agent: ${stage} succeeded on Host Toolchain.`
+                : `AI Agent: ${stage} failed — inspect logs.`
+            );
+            await refreshBuildJobs(targetProj.id);
+            const activeLog =
+              stage === 'synthesis'
+                ? data.logs.yosys
+                : stage === 'pnr'
+                ? data.logs.nextpnr
+                : data.logs.ecppack;
+            return {
+              ok,
+              stage,
+              runner: 'host-toolchain',
+              status: ok ? 'success' : 'error',
+              metrics: data.metrics
+                ? {
+                    achievedFreqMhz: data.metrics.achievedFreqMhz,
+                    lutsUsed: data.metrics.lutsUsed,
+                    ebrUsed: data.metrics.ebrUsed,
+                    pllUsed: data.metrics.pllUsed,
+                    wnsNs: data.metrics.wnsNs,
+                    tnsNs: data.metrics.tnsNs,
+                    bitstreamBytes: data.metrics.bitstreamBytes,
+                  }
+                : undefined,
+              diagnostics: preflight.diagnostics,
+              hints: data.hints,
+              logTail: (activeLog || []).slice(-20),
+              error: ok ? undefined : data.error || `${stage} failed on Host Toolchain.`,
+            };
+          }
+        } catch {
+          // Fall through to honest pre-flight report
+        } finally {
+          setRunningStage(null);
+        }
+      }
+
+      // Honest Browser Pre-Flight Mode fallback when no host binaries are present
+      const preflightLogs: FpgaProject['buildReport']['logs'] = {
+        yosys: preflight.yosysLines,
+        nextpnr: stage === 'synthesis' ? [] : preflight.nextpnrLines,
+        ecppack:
+          stage === 'bitstream'
+            ? [
+                `[PRE-FLIGHT] RTL & LPF verified cleanly for ${targetProj.filename} (${targetProj.boardRevision}).`,
+                '[INFO] Real binary design.bit requires OSS CAD Suite (yosys/nextpnr-ecp5/ecppack) on Host or Local Bridge.',
+              ]
+            : [],
+        openFPGALoader:
+          stage === 'bitstream'
+            ? [
+                `[INFO] Export ZIP and run "make design.bit", or connect Local Bridge to build and flash.`,
+              ]
+            : [],
+      };
+      updateProjectById(targetProj.id, (p) => ({
+        ...p,
+        buildReport: {
+          ...p.buildReport,
+          status: 'success',
+          runner: 'preflight',
+          lastRunAt: nowStr,
+          stageStates: {
+            synthesis: 'preflight',
+            pnr: stage === 'synthesis' ? 'idle' : 'preflight',
+            bitstream: stage === 'bitstream' ? 'preflight' : 'idle',
+            flash: 'idle',
+          },
+          targetFreqMhz: preflight.targetFreqMhz,
+          lutsUsed: preflight.estimatedLuts,
+          ebrUsed: preflight.estimatedEbrs,
+          pllUsed: preflight.estimatedPlls,
+          diagnostics: preflight.diagnostics,
+          logs: preflightLogs,
+        },
+      }));
+      setConsoleMsg(`AI Agent: ${stage} Pre-Flight passed (${preflight.estimatedLuts} est. LUTs).`);
+      return {
+        ok: true,
+        stage,
+        runner: 'preflight',
+        status: 'preflight',
+        metrics: {
+          lutsUsed: preflight.estimatedLuts,
+          ebrUsed: preflight.estimatedEbrs,
+          pllUsed: preflight.estimatedPlls,
+        },
+        diagnostics: preflight.diagnostics,
+        logTail: [
+          ...preflightLogs.yosys,
+          ...preflightLogs.nextpnr,
+          ...preflightLogs.ecppack,
+        ].slice(-20),
+      };
+    },
+    [bridge.connected, bridge.hostToolchainAvailable, consumeToolchainStream, customIpBlocks, ensureProjectPersisted, flashOptions, refreshBuildJobs, updateProjectById]
+  );
+
+  const handleReplaceProjectFromAgent = useCallback(
+    (next: FpgaProject, message?: string) => {
+      updateProjectById(next.id, () => next);
+      if (message) setConsoleMsg(message);
+      setSaveStatus('dirty');
+    },
+    [updateProjectById]
+  );
+
   const handleSaveCustomIp = async (block: IpBlockDefinition) => {
     const exists = customIpBlocks.some((b) => b.id === block.id);
     const url = exists ? `/api/ip-blocks/${encodeURIComponent(block.id)}` : '/api/ip-blocks';
@@ -1831,11 +2152,27 @@ export default function App() {
                   <Archive className="w-3.5 h-3.5 text-slate-600" />
                   Export ZIP
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAiPanelOpen((v) => !v)}
+                  title="Toggle Agentic AI FPGA Assistant"
+                  aria-pressed={aiPanelOpen}
+                  className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 text-[11.5px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    aiPanelOpen
+                      ? 'bg-[#008184] text-white border-[#006F72] shadow-2xs'
+                      : 'bg-white text-[#007B80] border-[#00979D]/40 hover:bg-[#00979D]/10'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  AI Agent
+                </button>
               </div>
             </div>
           )}
 
-          <main className="flex-1 min-h-0 overflow-hidden">
+          <div className="flex-1 flex min-h-0 overflow-hidden">
+          <main className="flex-1 min-w-0 min-h-0 overflow-hidden">
             {activeView === 'projects' && (
               <ProjectsView
                 projects={projects}
@@ -1908,6 +2245,18 @@ export default function App() {
               <TimingLogsView project={activeProject} buildJobs={buildJobs} bridge={bridge} />
             )}
           </main>
+
+          <AiAgentPanel
+            open={aiPanelOpen && activeView !== 'projects'}
+            onClose={() => setAiPanelOpen(false)}
+            project={activeProject}
+            customIpBlocks={customIpBlocks}
+            bridge={bridge}
+            onReplaceProject={handleReplaceProjectFromAgent}
+            onRunStageForAgent={handleRunStageForAgent}
+            onConfirmFlash={handleFlash}
+          />
+          </div>
         </div>
       </div>
 

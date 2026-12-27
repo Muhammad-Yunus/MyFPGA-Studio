@@ -2556,4 +2556,202 @@ endmodule`;
       db.sqlite.close();
     }
   });
+
+  it('executes grounded AI agent tools, enforces ECP5-25F limits & pin/port validation, gates flash confirmation, and validates /api/ai/agent', async () => {
+    const {
+      ECP5_DEVICE_LIMITS,
+      computeResourceSummary,
+      executeAgentToolCall,
+    } = await import('../src/utils/aiAgentExecutor');
+
+    expect(ECP5_DEVICE_LIMITS).toEqual({ luts: 24288, ebrs: 56, plls: 2, dsps: 28 });
+
+    let proj: FpgaProject = structuredClone(INITIAL_PROJECTS[0]);
+    proj.boardRevision = 'v8.2';
+    proj.nodes = [];
+    proj.wires = [];
+    proj.pins = [];
+
+    const ctx = {
+      getProject: () => proj,
+      setProject: (next: FpgaProject) => {
+        proj = next;
+      },
+      customIpBlocks: [],
+      bridgeConnected: false,
+      hostToolchainAvailable: false,
+      allowAutoFlash: false,
+      runPipelineStage: async (stage: 'synthesis' | 'pnr' | 'bitstream' | 'flash') => ({
+        ok: true,
+        stage,
+        runner: 'preflight' as const,
+        status: 'preflight' as const,
+        logTail: ['[PASS] preflight'],
+      }),
+    };
+
+    // 1. inspect_workspace returns verified Colorlight v8.2 defaults (P6, R7, T6)
+    const insp = await executeAgentToolCall({ id: 'c1', name: 'inspect_workspace', arguments: {} }, ctx);
+    expect(insp.ok).toBe(true);
+    expect(insp.result.boardRevision).toBe('v8.2');
+    expect((insp.result.boardDefaults as { oscPin: string; key1Pin: string; led1Pin: string })).toMatchObject({
+      oscPin: 'P6',
+      key1Pin: 'R7',
+      led1Pin: 'T6',
+    });
+
+    // 2. list_catalog_blocks returns real catalog blocks
+    const listRes = await executeAgentToolCall(
+      { id: 'c2', name: 'list_catalog_blocks', arguments: { query: 'prescaler' } },
+      ctx
+    );
+    expect(listRes.ok).toBe(true);
+    expect((listRes.result.matchedCount as number)).toBeGreaterThan(0);
+
+    // 3. Reject hallucinated blockId
+    const badBlock = await executeAgentToolCall(
+      { id: 'c3', name: 'add_block', arguments: { blockId: 'totally_fake_fpga_magic_block' } },
+      ctx
+    );
+    expect(badBlock.ok).toBe(false);
+    expect(String(badBlock.result.error)).toContain('does not exist');
+
+    // 4. Add real input (button R7), clock (P6), and output (LED T6)
+    const addClk = await executeAgentToolCall(
+      { id: 'c4', name: 'add_block', arguments: { blockId: 'ice_input_pin', instanceName: 'clk_25m', parameters: { SIGNAL: 'clk_25m', PIN: 'P6' } } },
+      ctx
+    );
+    expect(addClk.ok).toBe(true);
+    expect(addClk.result.assignedPin).toBe('P6');
+
+    const addBtn = await executeAgentToolCall(
+      { id: 'c5', name: 'add_block', arguments: { blockId: 'ice_input_pin', instanceName: 'btn_in' } },
+      ctx
+    );
+    expect(addBtn.ok).toBe(true);
+    expect(addBtn.result.assignedPin).toBe('R7');
+
+    const addLed = await executeAgentToolCall(
+      { id: 'c6', name: 'add_block', arguments: { blockId: 'ice_output_pin', instanceName: 'led_out' } },
+      ctx
+    );
+    expect(addLed.ok).toBe(true);
+    expect(addLed.result.assignedPin).toBe('T6');
+    expect(proj.nodes).toHaveLength(3);
+
+    // 5. Connect valid output -> input, reject hallucinated port & wrong direction
+    const btnNodeId = String(addBtn.result.nodeId);
+    const ledNodeId = String(addLed.result.nodeId);
+    const btnOutPort = (addBtn.result.ports as Array<{ id: string; direction: string }>).find((p) => p.direction === 'output')!.id;
+    const ledInPort = (addLed.result.ports as Array<{ id: string; direction: string }>).find((p) => p.direction === 'input')!.id;
+
+    const badPort = await executeAgentToolCall(
+      { id: 'c7', name: 'connect_ports', arguments: { sourceNodeId: btnNodeId, sourcePortId: 'nonexistent_port', targetNodeId: ledNodeId, targetPortId: ledInPort } },
+      ctx
+    );
+    expect(badPort.ok).toBe(false);
+    expect(Array.isArray(badPort.result.availablePorts)).toBe(true);
+
+    const badDir = await executeAgentToolCall(
+      { id: 'c8', name: 'connect_ports', arguments: { sourceNodeId: ledNodeId, sourcePortId: ledInPort, targetNodeId: btnNodeId, targetPortId: btnOutPort } },
+      ctx
+    );
+    expect(badDir.ok).toBe(false);
+
+    const goodWire = await executeAgentToolCall(
+      { id: 'c9', name: 'connect_ports', arguments: { sourceNodeId: btnNodeId, sourcePortId: btnOutPort, targetNodeId: ledNodeId, targetPortId: ledInPort } },
+      ctx
+    );
+    expect(goodWire.ok).toBe(true);
+
+    // 6. assign_pin rejects invalid ball, collision, and 74HC245 INPUT
+    const badBall = await executeAgentToolCall(
+      { id: 'c10', name: 'assign_pin', arguments: { signalName: 'foo', physicalPin: 'ZZ99', direction: 'OUTPUT' } },
+      ctx
+    );
+    expect(badBall.ok).toBe(false);
+
+    const hub75Input = await executeAgentToolCall(
+      { id: 'c11', name: 'assign_pin', arguments: { signalName: 'bad_in', physicalPin: 'C4', direction: 'INPUT' } },
+      ctx
+    );
+    expect(hub75Input.ok).toBe(false);
+    expect(String(hub75Input.result.error)).toContain('74HC245');
+
+    const collision = await executeAgentToolCall(
+      { id: 'c12', name: 'assign_pin', arguments: { signalName: 'other_sig', physicalPin: 'T6', direction: 'OUTPUT' } },
+      ctx
+    );
+    expect(collision.ok).toBe(false);
+    expect(String(collision.result.error)).toContain('already assigned');
+
+    // 7. update_block_parameters rejects broken customVerilog
+    const addCode = await executeAgentToolCall(
+      { id: 'c13', name: 'add_block', arguments: { blockId: 'ice_prescalern' } },
+      ctx
+    );
+    const badRtl = await executeAgentToolCall(
+      { id: 'c14', name: 'update_block_parameters', arguments: { nodeId: addCode.result.nodeId, customVerilog: 'module broken(\n wumbo wumbo he1219849\nendmodule' } },
+      ctx
+    );
+    expect(badRtl.ok).toBe(false);
+    expect(Array.isArray(badRtl.result.lintErrors)).toBe(true);
+
+    // 8. Resource summary + auto_layout + verify_design
+    const resSum = computeResourceSummary(proj);
+    expect(resSum.fitsOnDevice).toBe(true);
+    expect(resSum.lutsMax).toBe(24288);
+
+    const layoutRes = await executeAgentToolCall({ id: 'c15', name: 'auto_layout', arguments: {} }, ctx);
+    expect(layoutRes.ok).toBe(true);
+
+    const verifyRes = await executeAgentToolCall({ id: 'c16', name: 'verify_design', arguments: {} }, ctx);
+    expect(verifyRes.ok).toBe(true);
+
+    // 9. Flash pauses for user confirmation when allowAutoFlash is false
+    const flashGate = await executeAgentToolCall(
+      { id: 'c17', name: 'run_pipeline_stage', arguments: { stage: 'flash' } },
+      ctx
+    );
+    expect(flashGate.ok).toBe(false);
+    expect(flashGate.requiresConfirmation).toBe(true);
+
+    // 9b. remove_block removes node and cleans up linked pin
+    const nodeCountBefore = proj.nodes.length;
+    const remRes = await executeAgentToolCall(
+      { id: 'c17b', name: 'remove_block', arguments: { nodeId: addCode.result.nodeId } },
+      ctx
+    );
+    expect(remRes.ok).toBe(true);
+    expect(proj.nodes.length).toBe(nodeCountBefore - 1);
+
+    // 10. Validate POST /api/ai/agent input validation
+    const db = createDatabase(':memory:');
+    const repo = createRepository(db);
+    const app = createApp(repo);
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const base = `http://127.0.0.1:${port}`;
+
+      const emptyRes = await fetch(`${base}/api/ai/agent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(emptyRes.status).toBe(400);
+
+      const longRes = await fetch(`${base}/api/ai/agent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userPrompt: 'a'.repeat(4500) }),
+      });
+      expect(longRes.status).toBe(400);
+    } finally {
+      server.close();
+      db.sqlite.close();
+    }
+  });
 });
